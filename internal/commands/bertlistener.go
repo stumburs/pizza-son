@@ -52,7 +52,18 @@ const (
 	bertcheckOnlineCooldown  = 69 * time.Second
 	bertcheckOfflineCooldown = 10 * time.Minute
 	goldenzazabertChance     = 0.00005
+
+	// bertmasBertName is the seasonal December-only bert. Unlike
+	// goldenzazabert it is a regular entry in a channel's bert log; it is just
+	// skipped outside of December.
+	bertmasBertName = "Bertmas"
 )
+
+// bertmasAvailable reports whether the Bertmas bert can be pulled. It works on
+// every channel, but only during December.
+func bertmasAvailable(now time.Time) bool {
+	return now.Month() == time.December
+}
 
 // bertcheckCooldown picks the cooldown for the current stream state. Streams
 // keep the fast chat-friendly cooldown; offline channels slow down so people
@@ -83,7 +94,7 @@ func init() {
 			available := services.BertServiceInstance.GetBerts(ctx.Message.Channel)
 
 			allowGolden := ctx.Message.Channel == "sir_lysergium" && services.IsChannelLive(ctx.Message.Channel)
-			baseResponse := pickBertResponse(ctx.Message.User.Name, available, ctx.Message.Channel, allowGolden)
+			baseResponse := pickBertResponse(ctx.Message.User.Name, available, ctx.Message.Channel, allowGolden, time.Now())
 
 			if baseResponse == "" {
 				ctx.Client.Reply(ctx.Message.Channel, ctx.Message.ID, "No berts on this channel :(")
@@ -331,7 +342,7 @@ func bertStatsTarget(text, fallback string) string {
 	return strings.ToLower(strings.TrimPrefix(args[1], "@"))
 }
 
-func pickBertResponse(user string, availableBerts []string, channel string, allowGolden bool) string {
+func pickBertResponse(user string, availableBerts []string, channel string, allowGolden bool, now time.Time) string {
 	// we do a bit of trolling
 	if isTrollEnabled(channel) {
 		for _, rule := range trollRules {
@@ -349,9 +360,15 @@ func pickBertResponse(user string, availableBerts []string, channel string, allo
 
 	var filteredBerts []string
 	for _, b := range availableBerts {
-		if b != "goldenzazabert" {
-			filteredBerts = append(filteredBerts, b)
+		if b == "goldenzazabert" {
+			continue
 		}
+		// Bertmas is only collectable in December, on any channel. The name is
+		// matched case-insensitively so "bertmas" in the log works too.
+		if strings.EqualFold(b, bertmasBertName) && !bertmasAvailable(now) {
+			continue
+		}
+		filteredBerts = append(filteredBerts, b)
 	}
 
 	// Normal berts
