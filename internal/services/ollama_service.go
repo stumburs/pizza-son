@@ -149,8 +149,10 @@ func (s *OllamaService) GenerateChatResponse(msg models.Message, opts ...ChatOpt
 		genOpts = *cfg.options
 	}
 	if genOpts.NumPredict == nil {
-		np := config.Get().Ollama.NumPredict
-		genOpts.NumPredict = &np
+		if np := config.Get().Ollama.NumPredict; np != nil {
+			value := *np
+			genOpts.NumPredict = &value
+		}
 	}
 
 	// pass all messages directly

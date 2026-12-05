@@ -40,7 +40,7 @@ type Config struct {
 	Ollama struct {
 		Host       string `toml:"host"`
 		Model      string `toml:"model"`
-		NumPredict int    `toml:"num_predict"`
+		NumPredict *int   `toml:"num_predict"` // optional; nil lets Ollama use its default
 		MaxHistory int    `toml:"max_history"`
 	} `toml:"ollama"`
 
