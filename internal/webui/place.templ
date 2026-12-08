@@ -1,0 +1,54 @@
+package webui
+
+import "strconv"
+import "pizza-son/internal/place"
+
+templ PlacePage() {
+	@Layout("Place · pizza-son", "/place", "place", "place", placeContent())
+}
+
+templ placeContent() {
+	<div class="place-stage" id="placeViewport">
+		<canvas
+			id="placeCanvas"
+			width={ strconv.Itoa(place.Width) }
+			height={ strconv.Itoa(place.Height) }
+			aria-label="Shared 1000 by 1000 pixel canvas. Click a pixel to center and select it, or drag the canvas to select the pixel at the center. Scroll or pinch to zoom."
+		></canvas>
+		<div class="place-outline place-hover-outline" id="placeHoverOutline" hidden></div>
+		<div class="place-outline place-selected-outline" id="placeSelectedOutline" hidden></div>
+	</div>
+
+	<div class="place-pill" id="placePill">(—, —) —</div>
+
+	<button type="button" class="place-start" id="placeStart">Place a tile</button>
+
+	<div class="place-toolbar" id="placeToolbar" hidden>
+		<div class="place-palette" id="placePalette" role="group" aria-label="Colors">
+			for i, color := range place.Palette {
+				<button
+					type="button"
+					class="place-swatch"
+					data-color={ strconv.Itoa(i) }
+					data-name={ color.Name }
+					data-hex={ color.Hex }
+					style={ "background-color: " + color.Hex }
+					title={ color.Name }
+					aria-label={ color.Name }
+				></button>
+			}
+		</div>
+		<div class="place-actions">
+			<button type="button" class="place-action place-action-cancel" id="placeCancel" aria-label="Cancel">
+				<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+					<path d="M6 6l12 12M18 6L6 18"></path>
+				</svg>
+			</button>
+			<button type="button" class="place-action place-action-confirm" id="placeConfirm" aria-label="Place pixel" disabled>
+				<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d="M5 12.5l4.5 4.5L19 7"></path>
+				</svg>
+			</button>
+		</div>
+	</div>
+}

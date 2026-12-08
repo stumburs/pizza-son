@@ -31,6 +31,49 @@ func TestPanelPageHasBertcheckTab(t *testing.T) {
 	}
 }
 
+func TestPlacePageHasCanvasAndPalette(t *testing.T) {
+	var buf bytes.Buffer
+	if err := PlacePage().Render(context.Background(), &buf); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	html := buf.String()
+	for _, want := range []string{
+		`id="placeCanvas"`,
+		`id="placeViewport"`,
+		`width="1000"`,
+		`height="1000"`,
+		`id="placePill"`,
+		`id="placePalette"`,
+		`data-hex="#FFD635"`,
+		`id="placeHoverOutline"`,
+		`id="placeSelectedOutline"`,
+		`id="placeStart"`,
+		`id="placeToolbar"`,
+		`id="placeCancel"`,
+		`id="placeConfirm"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		`id="placeNameForm"`,
+		`id="placeStatsSummary"`,
+		`id="placeRecent"`,
+		`id="placeCooldown"`,
+		`id="placeZoomIn"`,
+		`id="placeCursorColor"`,
+	} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("unexpected %q", unwanted)
+		}
+	}
+	if got := strings.Count(html, `class="place-swatch"`); got != 32 {
+		t.Errorf("palette swatches = %d, want 32", got)
+	}
+}
+
 func TestPagesRender(t *testing.T) {
 	pages := []struct {
 		name string
@@ -42,6 +85,7 @@ func TestPagesRender(t *testing.T) {
 		{"quotes", QuotesPage()},
 		{"docs", DocsPage()},
 		{"vote", VotePage()},
+		{"place", PlacePage()},
 		{"panel", PanelPage()},
 	}
 

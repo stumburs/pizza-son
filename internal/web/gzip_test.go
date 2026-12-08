@@ -59,20 +59,25 @@ func TestGzipMiddlewareSkipsUnsupportedClients(t *testing.T) {
 }
 
 func TestGzipMiddlewareSkipsLiveFeed(t *testing.T) {
-	handler := gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: hi\n\n")
-	}))
+	tests := []string{"/api/live", "/api/place/stream"}
+	for _, path := range tests {
+		t.Run(path, func(t *testing.T) {
+			handler := gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: hi\n\n")
+			}))
 
-	req := httptest.NewRequest(http.MethodGet, "/api/live", nil)
-	req.Header.Set("Accept-Encoding", "gzip")
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
 
-	if got := rec.Header().Get("Content-Encoding"); got != "" {
-		t.Errorf("Content-Encoding = %q, want empty", got)
-	}
-	if got := rec.Body.String(); got != "data: hi\n\n" {
-		t.Errorf("body = %q", got)
+			if got := rec.Header().Get("Content-Encoding"); got != "" {
+				t.Errorf("Content-Encoding = %q, want empty", got)
+			}
+			if got := rec.Body.String(); got != "data: hi\n\n" {
+				t.Errorf("body = %q", got)
+			}
+		})
 	}
 }

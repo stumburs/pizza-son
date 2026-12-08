@@ -44,6 +44,12 @@ func (ws *WebService) Start() {
 	mux.HandleFunc("/api/activity/user", enableCORS(ws.handleActivityUser))
 	mux.HandleFunc("/api/vote/submit", enableCORS(ws.handleVoteSubmit))
 	mux.HandleFunc("/api/vote/results", enableCORS(ws.handleVoteResults))
+	mux.HandleFunc("/api/place/me", enableCORS(ws.handlePlaceMe))
+	mux.HandleFunc("/api/place/name", enableCORS(ws.handlePlaceName))
+	mux.HandleFunc("/api/place/pixel", enableCORS(ws.handlePlacePixel))
+	mux.HandleFunc("/api/place/stats", enableCORS(ws.handlePlaceStats))
+	mux.HandleFunc("/api/place/canvas.png", enableCORS(ws.handlePlaceCanvas))
+	mux.HandleFunc("/api/place/stream", enableCORS(ws.handlePlaceStream))
 	mux.HandleFunc("/api/live", enableCORS(services.LiveFeedInstance.HandleLiveFeed))
 
 	// Panel API (auth + settings control)
@@ -89,6 +95,7 @@ func siteHandler(staticFS fs.FS) http.Handler {
 		"/quotes":    webui.QuotesPage(),
 		"/docs":      webui.DocsPage(),
 		"/vote":      webui.VotePage(),
+		"/place":     webui.PlacePage(),
 		"/panel":     webui.PanelPage(),
 	}
 	notFound := webui.ErrorPage(http.StatusNotFound)

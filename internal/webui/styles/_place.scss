@@ -1,0 +1,232 @@
+// Page-specific styles for .page-place.
+// The page itself is the pixel canvas; the only chrome is a small status pill,
+// a start button, and a bottom color toolbar.
+
+.page-place {
+  position: relative;
+  height: calc(100vh - var(--header-height));
+  height: calc(100dvh - var(--header-height));
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg);
+  overscroll-behavior: none;
+
+  .place-stage {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    background: var(--bg);
+    cursor: crosshair;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .place-stage.is-panning {
+    cursor: grabbing;
+  }
+
+  .place-stage canvas {
+    position: absolute;
+    top: 0;
+    left: 0;
+    display: block;
+    max-width: none;
+    background: #fff;
+    image-rendering: pixelated;
+    transform-origin: 0 0;
+    will-change: transform;
+  }
+
+  .place-outline {
+    position: absolute;
+    z-index: 2;
+    pointer-events: none;
+    box-shadow: 0 0 0 1px #fff, 0 0 0 2px #000;
+  }
+
+  .place-selected-outline {
+    z-index: 3;
+  }
+
+  .place-pill {
+    position: absolute;
+    top: 14px;
+    left: 50%;
+    z-index: 40;
+    transform: translateX(-50%);
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: #fff;
+    color: #111;
+    font-family: "DM Mono", ui-monospace, monospace;
+    font-size: 0.78rem;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    white-space: nowrap;
+    pointer-events: none;
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.3);
+  }
+
+  .place-start {
+    position: absolute;
+    bottom: 22px;
+    left: 50%;
+    z-index: 25;
+    transform: translateX(-50%);
+    padding: 12px 24px;
+    border: 0;
+    border-radius: 999px;
+    background: #fff;
+    color: #111;
+    font-family: inherit;
+    font-size: 0.95rem;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+    transition: background-color 0.12s, transform 0.12s;
+  }
+
+  .place-start:hover {
+    background: #ececef;
+  }
+
+  .place-start:active {
+    transform: translateX(-50%) scale(0.98);
+  }
+
+  .place-toolbar {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 30;
+    padding: 12px 16px calc(14px + env(safe-area-inset-bottom));
+    background: #fff;
+    color: #111;
+    box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.28);
+    animation: place-toolbar-in 0.16s ease-out;
+  }
+
+  .place-palette {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .place-swatch {
+    flex: 1 1 0;
+    min-width: 0;
+    aspect-ratio: 1 / 1;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    cursor: pointer;
+    transition: filter 0.1s;
+  }
+
+  .place-swatch:hover {
+    filter: brightness(1.08) saturate(1.05);
+  }
+
+  .place-swatch:focus-visible {
+    position: relative;
+    z-index: 1;
+    outline: 2px solid #111;
+    outline-offset: 2px;
+  }
+
+  .place-swatch.selected {
+    box-shadow: inset 0 0 0 2px #fff, inset 0 0 0 4px #111;
+  }
+
+  .place-actions {
+    display: flex;
+    justify-content: center;
+    gap: 14px;
+    margin-top: 12px;
+  }
+
+  .place-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    cursor: pointer;
+    transition: opacity 0.12s, transform 0.12s;
+  }
+
+  .place-action:hover:not(:disabled) {
+    transform: scale(1.05);
+  }
+
+  .place-action:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .place-action-cancel {
+    background: #ececef;
+    color: #111;
+  }
+
+  .place-action-confirm {
+    background: #111;
+    color: #fff;
+  }
+
+  @media (max-width: 720px) {
+    .place-pill {
+      top: 10px;
+      padding: 6px 12px;
+      font-size: 0.74rem;
+    }
+
+    .place-start {
+      bottom: 16px;
+      padding: 11px 22px;
+    }
+
+    .place-toolbar {
+      padding-right: 12px;
+      padding-left: 12px;
+    }
+
+    .place-palette {
+      gap: 5px;
+      overflow-x: auto;
+      padding-bottom: 2px;
+      scrollbar-width: none;
+      touch-action: pan-x;
+    }
+
+    .place-palette::-webkit-scrollbar {
+      display: none;
+    }
+
+    .place-swatch {
+      flex: 0 0 26px;
+      height: 26px;
+      aspect-ratio: auto;
+    }
+
+    .place-actions {
+      margin-top: 10px;
+    }
+  }
+}
+
+@keyframes place-toolbar-in {
+  from {
+    transform: translateY(100%);
+  }
+
+  to {
+    transform: translateY(0);
+  }
+}

@@ -12,7 +12,7 @@ import (
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead ||
-			r.URL.Path == "/api/live" ||
+			isStreamingPath(r.URL.Path) ||
 			r.Header.Get("Range") != "" ||
 			!acceptsGzip(r) {
 			next.ServeHTTP(w, r)
@@ -30,6 +30,10 @@ func gzipMiddleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(gzw, r)
 	})
+}
+
+func isStreamingPath(path string) bool {
+	return path == "/api/live" || strings.HasPrefix(path, "/api/place/stream")
 }
 
 func acceptsGzip(r *http.Request) bool {
