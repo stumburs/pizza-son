@@ -62,6 +62,73 @@
     return palette[index] ? palette[index].hex : "#898D90";
   }
 
+  // ---------------------------------------------------------------- audio
+  // Short synthesized effects, so there are no audio assets to load.
+
+  var audioCtx = null;
+
+  function soundContext() {
+    if (!audioCtx) {
+      var Ctor = window.AudioContext || window.webkitAudioContext;
+      if (!Ctor) return null;
+      try {
+        audioCtx = new Ctor();
+      } catch (e) {
+        return null;
+      }
+    }
+    if (audioCtx.state === "suspended") {
+      try {
+        var resumed = audioCtx.resume();
+        if (resumed && resumed.catch) resumed.catch(function () {});
+      } catch (e) {}
+    }
+    return audioCtx;
+  }
+
+  function playTone(ctx, freq, delay, duration, volume, type, slideTo) {
+    var start = ctx.currentTime + delay;
+    var end = start + duration;
+    var osc = ctx.createOscillator();
+    var gain = ctx.createGain();
+
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, start);
+    if (slideTo) {
+      osc.frequency.exponentialRampToValueAtTime(slideTo, end);
+    }
+
+    gain.gain.setValueAtTime(0.0001, start);
+    gain.gain.exponentialRampToValueAtTime(volume, start + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, end);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(end + 0.02);
+  }
+
+  function playSound(name) {
+    var ctx = soundContext();
+    if (!ctx) return;
+    try {
+      if (name === "open") {
+        playTone(ctx, 440, 0, 0.07, 0.045, "sine");
+        playTone(ctx, 660, 0.06, 0.08, 0.045, "sine");
+      } else if (name === "close") {
+        playTone(ctx, 660, 0, 0.07, 0.045, "sine");
+        playTone(ctx, 440, 0.06, 0.08, 0.045, "sine");
+      } else if (name === "pick") {
+        playTone(ctx, 880, 0, 0.055, 0.04, "triangle", 1040);
+      } else if (name === "place") {
+        playTone(ctx, 190, 0, 0.15, 0.07, "sine", 95);
+        playTone(ctx, 760, 0, 0.045, 0.04, "triangle");
+      } else if (name === "click") {
+        playTone(ctx, 620, 0, 0.055, 0.04, "triangle", 480);
+      }
+    } catch (e) {}
+  }
+
   function readPalette() {
     swatches.forEach(function (button) {
       palette[parseInt(button.dataset.color, 10)] = {
@@ -87,6 +154,7 @@
       button.classList.toggle("selected", parseInt(button.dataset.color, 10) === index);
     });
     if (persist) {
+      playSound("pick");
       try { localStorage.setItem(LS_COLOR, String(index)); } catch (e) {}
     }
     if (selection) {
@@ -381,26 +449,32 @@
     confirmBtn.disabled = !selection || placing || !ready || cooling;
   }
 
-  function openToolbar() {
+  function openToolbar(withSound) {
+    var wasHidden = toolbar.hidden;
     toolbar.hidden = false;
     startBtn.hidden = true;
     renderVisible();
     updateOutlines();
     updateConfirmState();
+    if (withSound && wasHidden) playSound("open");
   }
 
-  function closeToolbar() {
+  function closeToolbar(withSound) {
+    var wasOpen = !toolbar.hidden;
     toolbar.hidden = true;
     startBtn.hidden = false;
     renderVisible();
     updateOutlines();
     updateConfirmState();
+    if (withSound && wasOpen) playSound("close");
   }
 
   function selectPixel(x, y) {
     if (placing) return;
     if (x < 0 || x >= W || y < 0 || y >= H) return;
-    openToolbar();
+    var wasHidden = toolbar.hidden;
+    openToolbar(false);
+    playSound(wasHidden ? "open" : "click");
     animateCenterTo(x, y);
   }
 
@@ -636,7 +710,8 @@
         if (result.data.next_place_at_ms) {
           applyCooldown(result.data.next_place_at_ms, result.data.server_time_ms);
         }
-        closeToolbar();
+        playSound("place");
+        closeToolbar(false);
       })
       .catch(function () {
         showNotice("Could not place pixel");
@@ -694,8 +769,8 @@
       });
     });
 
-    startBtn.addEventListener("click", openToolbar);
-    cancelBtn.addEventListener("click", closeToolbar);
+    startBtn.addEventListener("click", function () { openToolbar(true); });
+    cancelBtn.addEventListener("click", function () { closeToolbar(true); });
     confirmBtn.addEventListener("click", confirmPlacement);
 
     viewport.addEventListener("pointerdown", onPointerDown);
@@ -707,7 +782,7 @@
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape") {
         if (!toolbar.hidden) {
-          closeToolbar();
+          closeToolbar(true);
         }
         return;
       }
