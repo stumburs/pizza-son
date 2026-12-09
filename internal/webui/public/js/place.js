@@ -505,7 +505,7 @@
   }
 
   function startPinch() {
-    var points = Array.prototype.slice.call(pointers.values()).slice(0, 2);
+    var points = Array.from(pointers.values()).slice(0, 2);
     var rect = viewport.getBoundingClientRect();
     var midX = (points[0].x + points[1].x) / 2 - rect.left;
     var midY = (points[0].y + points[1].y) / 2 - rect.top;
@@ -520,7 +520,7 @@
 
   function updatePinch() {
     if (pointers.size < 2) return;
-    var points = Array.prototype.slice.call(pointers.values()).slice(0, 2);
+    var points = Array.from(pointers.values()).slice(0, 2);
     var rect = viewport.getBoundingClientRect();
     var distance = Math.max(1, Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y));
     var midX = (points[0].x + points[1].x) / 2 - rect.left;
