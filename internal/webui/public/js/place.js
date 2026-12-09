@@ -9,9 +9,7 @@
   var baseCtx = baseCanvas.getContext("2d", { alpha: false });
 
   var pillEl = document.getElementById("placePill");
-  var hoverOutline = document.getElementById("placeHoverOutline");
   var selectedOutline = document.getElementById("placeSelectedOutline");
-  var cursorColor = document.getElementById("placeCursorColor");
   var startBtn = document.getElementById("placeStart");
   var toolbar = document.getElementById("placeToolbar");
   var cancelBtn = document.getElementById("placeCancel");
@@ -26,7 +24,6 @@
   var palette = [];
   var selectedColor = 27;
   var selection = null;
-  var hover = null;
   var me = null;
   var ready = false;
   var placing = false;
@@ -89,7 +86,6 @@
     swatches.forEach(function (button) {
       button.classList.toggle("selected", parseInt(button.dataset.color, 10) === index);
     });
-    cursorColor.style.background = colorHex(index);
     if (persist) {
       try { localStorage.setItem(LS_COLOR, String(index)); } catch (e) {}
     }
@@ -111,22 +107,24 @@
   }
 
   function clampCenter() {
-    var halfW = viewW / (2 * zoom);
-    var halfH = viewH / (2 * zoom);
+    // Panning stops once the view center reaches a canvas edge, so the canvas
+    // is never lost entirely. That is also what lets the view center on an
+    // edge pixel at the fully zoomed-out framing.
+    centerX = clamp(centerX, 0, W);
+    centerY = clamp(centerY, 0, H);
+  }
 
-    // When the canvas is larger than the viewport, panning stops at its edges.
-    // When it is smaller (fully zoomed out), keep it centered so clicks cannot
-    // shift a fully visible canvas off to one side.
-    if (W * zoom >= viewW) {
-      centerX = clamp(centerX, halfW, W - halfW);
-    } else {
-      centerX = W / 2;
+  // The pixel under the center of the viewport is the selection. Panning and
+  // zooming therefore move the selection with the camera.
+  function syncSelectionToCenter() {
+    var point = viewCenterPixel();
+    if (selection && selection.x === point.x && selection.y === point.y) {
+      selection.color = selectedColor;
+      return;
     }
-    if (H * zoom >= viewH) {
-      centerY = clamp(centerY, halfH, H - halfH);
-    } else {
-      centerY = H / 2;
-    }
+    selection = { x: point.x, y: point.y, color: selectedColor };
+    renderVisible();
+    updateConfirmState();
   }
 
   function applyView() {
@@ -134,6 +132,7 @@
     var ty = viewH / 2 - centerY * zoom;
     canvas.style.transform = "translate(" + tx + "px, " + ty + "px) scale(" + zoom + ")";
     canvas.style.imageRendering = zoom < 1 ? "auto" : "pixelated";
+    syncSelectionToCenter();
     updateOutlines();
     updatePill();
   }
@@ -175,8 +174,7 @@
   }
 
   function updateOutlines() {
-    positionOutline(hoverOutline, hover);
-    positionOutline(selectedOutline, selection);
+    positionOutline(selectedOutline, toolbar.hidden ? null : selection);
   }
 
   function updatePill() {
@@ -185,9 +183,7 @@
       return;
     }
 
-    var point = hover || (selection
-      ? { x: selection.x, y: selection.y }
-      : viewCenterPixel());
+    var point = selection || viewCenterPixel();
     var text = "(" + point.x + ", " + point.y + ") " + (Math.round(zoom * 10) / 10).toFixed(1) + "x";
     if (cooldownKnown && nextPlaceAt > Date.now()) {
       text += " · " + formatClock((nextPlaceAt - Date.now()) / 1000);
@@ -265,8 +261,6 @@
 
   function onResize() {
     var wasFit = Math.abs(zoom - minZoom) < 0.001;
-    hover = null;
-    cursorColor.hidden = true;
     measure();
     minZoom = fitZoom();
     if (wasFit) {
@@ -288,10 +282,14 @@
     baseCtx.fillRect(event.x, event.y, 1, 1);
   }
 
+  function previewVisible() {
+    return !toolbar.hidden;
+  }
+
   function renderVisible() {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(baseCanvas, 0, 0);
-    if (selection) {
+    if (selection && previewVisible()) {
       ctx.fillStyle = colorHex(selection.color);
       ctx.fillRect(selection.x, selection.y, 1, 1);
     }
@@ -372,10 +370,6 @@
   function applyPixel(event) {
     if (!event || !palette[event.color]) return;
     drawBaseEvent(event);
-    if (selection && selection.x === event.x && selection.y === event.y) {
-      selection = null;
-      updateConfirmState();
-    }
     renderVisible();
     updateOutlines();
   }
@@ -390,17 +384,14 @@
   function openToolbar() {
     toolbar.hidden = false;
     startBtn.hidden = true;
+    renderVisible();
+    updateOutlines();
     updateConfirmState();
   }
 
   function closeToolbar() {
     toolbar.hidden = true;
     startBtn.hidden = false;
-    clearSelection();
-  }
-
-  function clearSelection() {
-    selection = null;
     renderVisible();
     updateOutlines();
     updateConfirmState();
@@ -410,55 +401,15 @@
     if (placing) return;
     if (x < 0 || x >= W || y < 0 || y >= H) return;
     openToolbar();
-    selection = { x: x, y: y, color: selectedColor };
-    renderVisible();
-    updateOutlines();
-    updateConfirmState();
     animateCenterTo(x, y);
   }
 
   // -------------------------------------------------------------- pointers
 
-  function setHover(clientX, clientY) {
-    var point = screenToCanvas(clientX, clientY);
-    if (!point) {
-      hover = null;
-      updateOutlines();
-      updatePill();
-      cursorColor.hidden = true;
-      return;
-    }
-
-    hover = { x: Math.floor(point.x), y: Math.floor(point.y) };
-    updateOutlines();
-    updatePill();
-
-    cursorColor.style.background = colorHex(selectedColor);
-    var left = clientX + 14;
-    var top = clientY + 18;
-    var size = 18;
-    if (left + size + 4 > window.innerWidth) left = clientX - 14 - size;
-    if (top + size + 4 > window.innerHeight) top = clientY - 18 - size;
-    cursorColor.style.left = left + "px";
-    cursorColor.style.top = top + "px";
-    cursorColor.hidden = false;
-  }
-
-  function clearHover() {
-    hover = null;
-    updateOutlines();
-    updatePill();
-    cursorColor.hidden = true;
-  }
-
   function onPointerDown(event) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
 
     cancelCameraAnimation();
-    hover = null;
-    updateOutlines();
-    updatePill();
-    cursorColor.hidden = true;
 
     try { viewport.setPointerCapture(event.pointerId); } catch (e) {}
     pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -524,24 +475,13 @@
         centerY = gesture.startCenterY - dy / zoom;
         clampCenter();
         applyView();
-        hover = null;
-        updateOutlines();
-        cursorColor.hidden = true;
-        updatePill();
         if (event.cancelable) event.preventDefault();
         return;
       }
     } else if (gesture && gesture.kind === "pinch") {
       if (event.cancelable) event.preventDefault();
       updatePinch();
-      hover = null;
-      updateOutlines();
-      cursorColor.hidden = true;
       return;
-    }
-
-    if (event.pointerType !== "touch") {
-      setHover(event.clientX, event.clientY);
     }
   }
 
@@ -556,9 +496,6 @@
       var point = screenToCanvas(event.clientX, event.clientY);
       if (point) {
         selectPixel(Math.floor(point.x), Math.floor(point.y));
-        if (event.pointerType !== "touch") {
-          setHover(event.clientX, event.clientY);
-        }
       }
     }
 
@@ -585,7 +522,6 @@
     var factor = Math.exp(-event.deltaY * 0.0015);
     factor = clamp(factor, 0.5, 2);
     zoomAt(zoom * factor, event.clientX, event.clientY);
-    setHover(event.clientX, event.clientY);
   }
 
   // -------------------------------------------------------------- cooldown
@@ -766,18 +702,13 @@
     viewport.addEventListener("pointermove", onPointerMove);
     viewport.addEventListener("pointerup", function (event) { onPointerUp(event, false); });
     viewport.addEventListener("pointercancel", function (event) { onPointerUp(event, true); });
-    viewport.addEventListener("pointerleave", function () {
-      if (!gesture) clearHover();
-    });
     viewport.addEventListener("wheel", onWheel, { passive: false });
 
     document.addEventListener("keydown", function (event) {
       if (event.key === "Escape") {
         if (!toolbar.hidden) {
           closeToolbar();
-          return;
         }
-        clearSelection();
         return;
       }
       if (event.key === "Enter" && !toolbar.hidden && !isButton(event.target)) {

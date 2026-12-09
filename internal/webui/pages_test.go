@@ -46,7 +46,6 @@ func TestPlacePageHasCanvasAndPalette(t *testing.T) {
 		`id="placePill"`,
 		`id="placePalette"`,
 		`data-hex="#FFD635"`,
-		`id="placeHoverOutline"`,
 		`id="placeSelectedOutline"`,
 		`id="placeStart"`,
 		`id="placeToolbar"`,
@@ -64,6 +63,7 @@ func TestPlacePageHasCanvasAndPalette(t *testing.T) {
 		`id="placeCooldown"`,
 		`id="placeZoomIn"`,
 		`id="placeCursorColor"`,
+		`id="placeHoverOutline"`,
 	} {
 		if strings.Contains(html, unwanted) {
 			t.Errorf("unexpected %q", unwanted)
@@ -71,6 +71,26 @@ func TestPlacePageHasCanvasAndPalette(t *testing.T) {
 	}
 	if got := strings.Count(html, `class="place-swatch"`); got != 32 {
 		t.Errorf("palette swatches = %d, want 32", got)
+	}
+}
+
+func TestOverviewPageLinksKanbanBoard(t *testing.T) {
+	var buf bytes.Buffer
+	if err := OverviewPage().Render(context.Background(), &buf); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	html := buf.String()
+	for _, want := range []string{
+		`class="planning-link"`,
+		`href="https://trello.com/b/0yYnFH46/pizzason"`,
+		`target="_blank"`,
+		`rel="noopener"`,
+		`working on`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing %q", want)
+		}
 	}
 }
 
