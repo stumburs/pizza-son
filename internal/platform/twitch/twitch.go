@@ -23,11 +23,11 @@ type Sender struct {
 }
 
 func (t *Sender) Say(channel, message string) {
-	t.bot.client.Say(channel, message)
+	t.bot.client.Say(channel, trimToTwitchLimit(message))
 }
 
 func (t *Sender) Reply(channel, msgID, message string) {
-	t.bot.client.Reply(channel, msgID, message)
+	t.bot.client.Reply(channel, msgID, trimToTwitchLimit(message))
 }
 
 func New(channels []string, registry *bot.Registry) *Bot {
@@ -38,7 +38,7 @@ func New(channels []string, registry *bot.Registry) *Bot {
 }
 
 func (b *Bot) Say(channel, message string) {
-	b.client.Say(channel, message)
+	b.client.Say(channel, trimToTwitchLimit(message))
 }
 
 func (b *Bot) Start() error {
@@ -69,7 +69,7 @@ func (b *Bot) setupHandlers() {
 			}
 
 			if raiderUsername != "" {
-				b.client.Say(message.Channel, fmt.Sprintf("hibert %s and raiders", raiderUsername))
+				b.Say(message.Channel, fmt.Sprintf("hibert %s and raiders", raiderUsername))
 				// Auto raid shoutout (disabled for now to not take human jobs)
 				// log.Printf("[Twitch] Channel #%s was raided by %s! Shouting out...", message.Channel, raiderUsername)
 				// go services.TwitchServiceInstance.Shoutout(message.Channel, raiderUsername)
@@ -113,4 +113,53 @@ func messageToMessage(m twitch.PrivateMessage) models.Message {
 	}
 
 	return msg
+}
+
+const (
+	// maxMessageLength is Twitch's chat message limit. Twitch counts UTF-16
+	// code units, so characters outside the BMP (most emoji) count as two.
+	maxMessageLength = 500
+
+	// truncationSuffix marks a message that was shortened to fit.
+	truncationSuffix = "…"
+)
+
+// trimToTwitchLimit ensures an outgoing message fits Twitch's chat limit.
+// Truncation happens between runes so multi-byte characters and surrogate
+// pairs are never split.
+func trimToTwitchLimit(message string) string {
+	if messageUTF16Len(message) <= maxMessageLength {
+		return message
+	}
+
+	budget := maxMessageLength - runeUTF16Len('…')
+	var b strings.Builder
+	b.Grow(len(message))
+
+	units := 0
+	for _, r := range message {
+		n := runeUTF16Len(r)
+		if units+n > budget {
+			break
+		}
+		b.WriteRune(r)
+		units += n
+	}
+
+	return strings.TrimRight(b.String(), " \t\r\n") + truncationSuffix
+}
+
+func messageUTF16Len(message string) int {
+	units := 0
+	for _, r := range message {
+		units += runeUTF16Len(r)
+	}
+	return units
+}
+
+func runeUTF16Len(r rune) int {
+	if r > 0xFFFF {
+		return 2
+	}
+	return 1
 }
