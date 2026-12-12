@@ -1,8 +1,10 @@
 package services
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,14 +13,30 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/JexSrs/go-ollama"
+	"github.com/ollama/ollama/api"
 )
+
+const (
+	// defaultOllamaHost matches the address Ollama listens on by default.
+	defaultOllamaHost = "http://localhost:11434"
+
+	// maxAmbientMessages is how many chat messages are kept per channel as
+	// ambient context for the LLM.
+	maxAmbientMessages = 40
+
+	// defaultMaxHistory is the fallback number of exchanges kept per
+	// channel/command when max_history is not configured.
+	defaultMaxHistory = 80
+)
+
+// nonStreaming is used for every request because the bot wants complete
+// responses rather than incremental chunks.
+var nonStreaming = false
 
 type chatOptions struct {
 	prompt    string
 	command   string
 	model     string
-	options   *ollama.Options
 	stateless bool
 }
 
@@ -36,10 +54,6 @@ func WithModel(m string) ChatOption {
 	return func(o *chatOptions) { o.model = m }
 }
 
-func WithOptions(opts *ollama.Options) ChatOption {
-	return func(o *chatOptions) { o.options = opts }
-}
-
 // WithoutHistory disables both the stored conversation and the ambient chat
 // context. The response is generated from the system prompt and current prompt
 // only, and the exchange is not saved.
@@ -48,51 +62,84 @@ func WithoutHistory() ChatOption {
 }
 
 type promptContext struct {
-	template string           // raw system prompt with {{placeholders}}
-	messages []ollama.Message // history for this context
+	template string        // raw system prompt with {{placeholders}}
+	messages []api.Message // history for this context
 }
 
 type OllamaService struct {
-	Client   *ollama.Ollama
+	client *api.Client
+
 	mu       sync.Mutex
-	ambient  map[string][]ollama.Message // channel -> chat messages
-	contexts map[string]*promptContext   // "channel:command" -> prompt context
+	ambient  map[string][]api.Message  // channel -> chat messages
+	contexts map[string]*promptContext // "channel:command" -> prompt context
 }
 
 var OllamaServiceInstance *OllamaService
 
 func NewOllamaService() {
-	u, err := url.Parse(config.Get().Ollama.Host)
-	if err != nil {
-		panic(err)
-	}
+	OllamaServiceInstance = newOllamaService(config.Get().Ollama.Host)
+}
 
-	OllamaServiceInstance = &OllamaService{
-		Client:   ollama.New(*u),
-		ambient:  make(map[string][]ollama.Message),
+func newOllamaService(host string) *OllamaService {
+	return &OllamaService{
+		client:   api.NewClient(ollamaURL(host), http.DefaultClient),
+		ambient:  make(map[string][]api.Message),
 		contexts: make(map[string]*promptContext),
 	}
 }
 
+// ollamaURL normalizes the configured host. Like the Ollama CLI, a host
+// without a scheme is accepted, so "192.168.0.101:11434" works as expected.
+func ollamaURL(host string) *url.URL {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = defaultOllamaHost
+	}
+	if !strings.Contains(host, "://") {
+		host = "http://" + host
+	}
+
+	u, err := url.Parse(host)
+	if err != nil {
+		log.Printf("[Ollama] Invalid host %q: %v; falling back to %s", host, err, defaultOllamaHost)
+		u, _ = url.Parse(defaultOllamaHost)
+	}
+	return u
+}
+
+// OnPrivateMessage records a chat message as ambient context for the LLM. It
+// only touches in-memory state, so callers may invoke it from any goroutine.
 func (s *OllamaService) OnPrivateMessage(msg models.Message) {
-	role := "user"
-	content := fmt.Sprintf("%s chatted: %s", msg.User.DisplayName, msg.Text)
-	entry := ollama.Message{Role: &role, Content: &content}
+	if s == nil {
+		return
+	}
+
+	entry := api.Message{
+		Role:    "user",
+		Content: fmt.Sprintf("%s chatted: %s", msg.User.DisplayName, msg.Text),
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	ambient := s.ambient[msg.Channel]
-	ambient = append(ambient, entry)
-
-	maxAmbient := 40
-	if len(ambient) > maxAmbient {
-		ambient = ambient[len(ambient)-maxAmbient:]
+	ambient := append(s.ambient[msg.Channel], entry)
+	if len(ambient) > maxAmbientMessages {
+		ambient = append([]api.Message(nil), ambient[len(ambient)-maxAmbientMessages:]...)
 	}
 	s.ambient[msg.Channel] = ambient
 }
 
-func (s *OllamaService) GenerateChatResponse(msg models.Message, opts ...ChatOption) (*ollama.ChatResponse, error) {
+// GenerateChatResponse builds the conversation for a message and asks Ollama
+// for a reply. It returns the complete response.
+//
+// The service lock is only held while reading or writing its maps. Prompt file
+// I/O and the model request itself happen without the lock so that one slow
+// generation does not block other channels.
+func (s *OllamaService) GenerateChatResponse(msg models.Message, opts ...ChatOption) (*api.ChatResponse, error) {
+	if s == nil || s.client == nil {
+		return nil, fmt.Errorf("ollama service is not initialized")
+	}
+
 	cfg := chatOptions{
 		model: config.Get().Ollama.Model,
 	}
@@ -105,99 +152,147 @@ func (s *OllamaService) GenerateChatResponse(msg models.Message, opts ...ChatOpt
 		command = ExtractCommand(msg.Text)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// build messages: [system] + [ambient] + [context history] + [current prompt]
-	chatMsgs := make([]ollama.Message, 0, 64)
-
-	// system prompt from per-command context
+	// Snapshot everything needed for this request while holding the lock.
 	contextKey := msg.Channel + ":" + command
-	pc, exists := s.contexts[contextKey]
-	if !exists {
-		raw := s.GetPromptByCommand(command)
-		pc = &promptContext{template: raw}
+	s.mu.Lock()
+	pc, contextExists := s.contexts[contextKey]
+	template := ""
+	var history []api.Message
+	if contextExists {
+		template = pc.template
+		history = append([]api.Message(nil), pc.messages...)
+	}
+	ambient := append([]api.Message(nil), s.ambient[msg.Channel]...)
+	s.mu.Unlock()
+
+	if !contextExists {
+		template = s.GetPromptByCommand(command)
 		if !cfg.stateless {
-			s.contexts[contextKey] = pc
+			s.mu.Lock()
+			// Another request may have created the context while the prompt
+			// file was being read, so prefer the existing one.
+			if existing, ok := s.contexts[contextKey]; ok {
+				template = existing.template
+				history = append([]api.Message(nil), existing.messages...)
+			} else {
+				s.contexts[contextKey] = &promptContext{template: template}
+			}
+			s.mu.Unlock()
 		}
 	}
-	filled := FillPlaceholders(msg, pc.template)
-	if strings.TrimSpace(filled) != "" {
-		sysRole := "system"
-		chatMsgs = append(chatMsgs, ollama.Message{Role: &sysRole, Content: &filled})
-	}
 
-	// ambient context (general chat messages)
+	// Build messages: [system] + [ambient] + [context history] + [current prompt].
+	chatMsgs := make([]api.Message, 0, len(ambient)+len(history)+2)
+	if filled := strings.TrimSpace(FillPlaceholders(msg, template)); filled != "" {
+		chatMsgs = append(chatMsgs, api.Message{Role: "system", Content: filled})
+	}
 	if !cfg.stateless {
-		if ambient, ok := s.ambient[msg.Channel]; ok {
-			chatMsgs = append(chatMsgs, ambient...)
-		}
-
-		// command history
-		chatMsgs = append(chatMsgs, pc.messages...)
+		chatMsgs = append(chatMsgs, ambient...)
+		chatMsgs = append(chatMsgs, history...)
 	}
 
-	// current user prompt
-	userRole := "user"
-	promptText := fmt.Sprintf("%s asked: %s", msg.User.DisplayName, cfg.prompt)
-	currentMsg := ollama.Message{Role: &userRole, Content: &promptText}
+	currentMsg := api.Message{
+		Role:    "user",
+		Content: fmt.Sprintf("%s asked: %s", msg.User.DisplayName, cfg.prompt),
+	}
 	chatMsgs = append(chatMsgs, currentMsg)
 
-	// build options
-	genOpts := ollama.Options{}
-	if cfg.options != nil {
-		genOpts = *cfg.options
+	req := &api.ChatRequest{
+		Model:    cfg.model,
+		Messages: chatMsgs,
+		Stream:   &nonStreaming,
 	}
-	if genOpts.NumPredict == nil {
-		if np := config.Get().Ollama.NumPredict; np != nil {
-			value := *np
-			genOpts.NumPredict = &value
-		}
+	if np := config.Get().Ollama.NumPredict; np != nil {
+		req.Options = map[string]any{"num_predict": *np}
 	}
 
-	// pass all messages directly
-	builders := make([]func(*ollama.ChatRequestBuilder), 0, len(chatMsgs)+2)
-	builders = append(builders, s.Client.Chat.WithModel(cfg.model))
-	builders = append(builders, s.Client.Chat.WithOptions(genOpts))
-	for i := range chatMsgs {
-		m := chatMsgs[i]
-		builders = append(builders, s.Client.Chat.WithMessage(m))
-	}
-
-	res, err := s.Client.Chat(nil, builders...)
+	res, err := s.chat(context.Background(), req)
 	if err != nil {
-		return &ollama.ChatResponse{}, err
+		return nil, err
 	}
 
-	// store the exchange in command context history
+	// Store the exchange unless the context was cleared while generating (for
+	// example by !lobotomize). Not resurrecting a deleted context keeps the
+	// command's promise that memory is gone.
 	if !cfg.stateless {
-		pc.messages = append(pc.messages, currentMsg, res.Message)
+		s.mu.Lock()
+		if pc, ok := s.contexts[contextKey]; ok {
+			pc.messages = append(pc.messages, currentMsg, res.Message)
 
-		// trim to max history (each entry is a 2 message)
-		maxHistory := config.Get().Ollama.MaxHistory
-		if maxHistory <= 0 {
-			maxHistory = 80
+			maxHistory := config.Get().Ollama.MaxHistory
+			if maxHistory <= 0 {
+				maxHistory = defaultMaxHistory
+			}
+			maxStored := maxHistory * 2
+			if len(pc.messages) > maxStored {
+				pc.messages = append([]api.Message(nil), pc.messages[len(pc.messages)-maxStored:]...)
+			}
 		}
-		maxStored := maxHistory * 2
-		if len(pc.messages) > maxStored {
-			pc.messages = pc.messages[len(pc.messages)-maxStored:]
-		}
+		s.mu.Unlock()
 	}
 
 	return res, nil
 }
 
-func (s *OllamaService) GenerateResponse(prompt string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	res, err := s.Client.Generate(
-		s.Client.Generate.WithModel(config.Get().Ollama.Model),
-		s.Client.Generate.WithPrompt(prompt),
-	)
-	if err != nil {
-		panic(err)
+// GenerateResponse asks Ollama to complete a single prompt. Unlike the old
+// implementation, a failed request is reported to the caller instead of
+// panicking and taking the bot down.
+func (s *OllamaService) GenerateResponse(prompt string) (string, error) {
+	if s == nil || s.client == nil {
+		return "", fmt.Errorf("ollama service is not initialized")
 	}
-	return res.Response
+
+	req := &api.GenerateRequest{
+		Model:  config.Get().Ollama.Model,
+		Prompt: prompt,
+		Stream: &nonStreaming,
+	}
+	return s.generate(context.Background(), req)
+}
+
+func (s *OllamaService) chat(ctx context.Context, req *api.ChatRequest) (*api.ChatResponse, error) {
+	var (
+		last    api.ChatResponse
+		content strings.Builder
+		got     bool
+	)
+
+	err := s.client.Chat(ctx, req, func(res api.ChatResponse) error {
+		last = res
+		content.WriteString(res.Message.Content)
+		got = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !got {
+		return nil, fmt.Errorf("ollama returned no chat response")
+	}
+
+	last.Message.Content = content.String()
+	return &last, nil
+}
+
+func (s *OllamaService) generate(ctx context.Context, req *api.GenerateRequest) (string, error) {
+	var (
+		content strings.Builder
+		got     bool
+	)
+
+	err := s.client.Generate(ctx, req, func(res api.GenerateResponse) error {
+		content.WriteString(res.Response)
+		got = true
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if !got {
+		return "", fmt.Errorf("ollama returned no generate response")
+	}
+
+	return content.String(), nil
 }
 
 func (s *OllamaService) Lobotomize(channel string) {
@@ -217,22 +312,22 @@ func (s *OllamaService) Lobotomize(channel string) {
 
 func (s *OllamaService) GetRecentAmbient(channel string, count int) string {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	msgs := s.ambient[channel]
+	start := 0
+	if count > 0 && len(msgs) > count {
+		start = len(msgs) - count
+	}
+	recent := append([]api.Message(nil), msgs[start:]...)
+	s.mu.Unlock()
 
-	msgs, ok := s.ambient[channel]
-	if !ok || len(msgs) == 0 {
+	if len(recent) == 0 {
 		return "(no recent chat)"
 	}
 
-	start := 0
-	if len(msgs) > count {
-		start = len(msgs) - count
-	}
-
-	var lines []string
-	for _, m := range msgs[start:] {
-		if m.Content != nil {
-			lines = append(lines, *m.Content)
+	lines := make([]string, 0, len(recent))
+	for _, m := range recent {
+		if m.Content != "" {
+			lines = append(lines, m.Content)
 		}
 	}
 	return strings.Join(lines, "\n")

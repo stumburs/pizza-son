@@ -331,10 +331,7 @@ func (s *STTService) handleTranscript(channel, transcript string) {
 		return
 	}
 
-	response := ""
-	if res.Message.Content != nil {
-		response = strings.TrimSpace(*res.Message.Content)
-	}
+	response := strings.TrimSpace(res.Message.Content)
 
 	if response == "" || response == "SILENCE" {
 		logging.Debugf("[STT] %s: LLM returned SILENCE, not responding", channel)

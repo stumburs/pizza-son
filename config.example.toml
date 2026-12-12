@@ -15,6 +15,7 @@ moderators = [] # bot moderator permission
 supporters = [] # ko-fi supporters
 
 [ollama]
+# Scheme is optional: "host:port" is treated as http://host:port.
 host = "192.168.0.101:11434"
 model = "mistral:latest"
 # Optional. Omit to let Ollama use its default.
