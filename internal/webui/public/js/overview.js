@@ -161,6 +161,9 @@
         document.getElementById("statDiscord").textContent = formatNumber(
           data.bot?.discord_channels
         );
+        document.getElementById("statFluxer").textContent = formatNumber(
+          data.bot?.fluxer_channels
+        );
         document.getElementById("statLive").textContent = formatNumber(totals.live_channels);
         document.getElementById("statStreamed").textContent = formatHours(totals.streamed_seconds);
         document.getElementById("statMessages").textContent = formatNumber(totals.messages);

@@ -14,7 +14,7 @@ func FillPlaceholders(msg models.Message, prompt string) string {
 		channelInfo = TwitchServiceInstance.GetStreamInfo(msg.Channel)
 	} else {
 		channelInfo = StreamInfo{
-			ChannelName: "Discord",
+			ChannelName: msg.Platform.DisplayName(),
 			GameName:    "N/A",
 			StreamTitle: "Not a Twitch Stream",
 		}

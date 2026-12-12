@@ -2,7 +2,6 @@ package commands
 
 import (
 	"pizza-son/internal/bot"
-	"pizza-son/internal/models"
 	"pizza-son/internal/services"
 	"strings"
 )
@@ -20,7 +19,7 @@ func init() {
 		Description: "Detects scam bots and automatically bans them.",
 		Handler: func(ctx bot.CommandContext) bool {
 			// Exclude Discord
-			if ctx.Message.Platform == models.PlatformDiscord {
+			if ctx.Message.Platform.IsDiscordLike() {
 				return false
 			}
 			if !ctx.Message.FirstMessage {

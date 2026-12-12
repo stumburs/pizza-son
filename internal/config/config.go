@@ -20,6 +20,16 @@ type Notification struct {
 	Message        string `toml:"message"` // Custom ping message, supports {{channel}}, {{game}}, {{title}}. Defaults to "@everyone"
 }
 
+// FluxerInstance is one Fluxer instance the bot connects to. Fluxer can be
+// self-hosted, so every instance has its own endpoints, bot token and channel
+// IDs. Origin defaults to the public fluxer.app instance and is discovered via
+// its /.well-known/fluxer document.
+type FluxerInstance struct {
+	Origin   string   `toml:"origin"`
+	Token    string   `toml:"token"`
+	Channels []string `toml:"channels"` // Channel IDs the bot is allowed to participate in
+}
+
 type Config struct {
 	Twitch struct {
 		User            string `toml:"user"`
@@ -65,6 +75,10 @@ type Config struct {
 		Channels []string       `toml:"channels"` // List of channels IDs the bot is allowed to participate in
 		Links    []StreamerLink `toml:"links"`    // Twitch - Discord
 	} `toml:"discord"`
+
+	Fluxer struct {
+		Instances []FluxerInstance `toml:"instances"`
+	} `toml:"fluxer"`
 }
 
 var cfg *Config

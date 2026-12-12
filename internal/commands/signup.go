@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log"
 	"pizza-son/internal/bot"
-	"pizza-son/internal/models"
 	"pizza-son/internal/services"
 	"pizza-son/internal/store"
 	"strings"
@@ -51,7 +50,7 @@ func init() {
 		},
 		Handler: func(ctx bot.CommandContext) {
 			// Exclude Discord
-			if ctx.Message.Platform == models.PlatformDiscord {
+			if ctx.Message.Platform.IsDiscordLike() {
 				ctx.Client.Reply(ctx.Message.Channel, ctx.Message.ID, "This is a Twitch exclusive command.")
 				return
 			}

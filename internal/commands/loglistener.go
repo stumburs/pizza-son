@@ -3,7 +3,6 @@ package commands
 import (
 	"pizza-son/internal/bot"
 	"pizza-son/internal/config"
-	"pizza-son/internal/models"
 	"pizza-son/internal/services"
 	"strings"
 )
@@ -15,7 +14,7 @@ func init() {
 		Passive:     true,
 		Handler: func(ctx bot.CommandContext) bool {
 			// Exclude Discord
-			if ctx.Message.Platform == models.PlatformDiscord {
+			if ctx.Message.Platform.IsDiscordLike() {
 				return false
 			}
 			if strings.HasPrefix(ctx.Message.Text, config.Get().Bot.Prefix) {

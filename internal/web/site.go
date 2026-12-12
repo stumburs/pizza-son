@@ -24,6 +24,7 @@ type SiteBotInfo struct {
 	Prefix          string `json:"prefix"`
 	TwitchChannels  int    `json:"twitch_channels"`
 	DiscordChannels int    `json:"discord_channels"`
+	FluxerChannels  int    `json:"fluxer_channels"`
 }
 
 type SiteTotals struct {
@@ -129,6 +130,9 @@ func buildSiteSummary(
 		}
 		summary.Bot.TwitchChannels = len(cfg.Bot.Channels)
 		summary.Bot.DiscordChannels = len(cfg.Discord.Channels)
+		for _, instance := range cfg.Fluxer.Instances {
+			summary.Bot.FluxerChannels += len(instance.Channels)
+		}
 	}
 
 	activityStats := services.GlobalActivityStats{}
@@ -146,7 +150,7 @@ func buildSiteSummary(
 		}
 	}
 	for name, stats := range activityStats.Channels {
-		if stats.Platform == models.PlatformDiscord {
+		if stats.Platform.IsDiscordLike() {
 			continue
 		}
 		channels[name] = struct{}{}

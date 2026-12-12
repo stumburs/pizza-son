@@ -53,3 +53,18 @@ channels = ["channel_id"]
 # twitch_channel = "username"
 # discord_webhook = "webhook_url"
 # discord_user_id = "user_id"
+
+# Fluxer supports both the public fluxer.app instance and self-hosted ones.
+# Add one [[fluxer.instances]] block per instance. Each instance has its own
+# bot token and channel IDs because IDs are only unique within one instance.
+# Omit origin to use fluxer.app.
+#
+# [[fluxer.instances]]
+# origin = "https://fluxer.app"
+# token = "bot_token"
+# channels = ["channel_id"]
+#
+# [[fluxer.instances]]
+# origin = "https://fluxer.example.com"
+# token = "self_hosted_bot_token"
+# channels = ["channel_id"]

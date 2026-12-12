@@ -8,6 +8,7 @@ import (
 	"pizza-son/internal/commands"
 	"pizza-son/internal/config"
 	"pizza-son/internal/platform/discord"
+	"pizza-son/internal/platform/fluxer"
 	"pizza-son/internal/platform/twitch"
 	"pizza-son/internal/services"
 	"pizza-son/internal/web"
@@ -62,6 +63,12 @@ func main() {
 		log.Fatalf("[Main] Failed to initialize Discord bot: %v", err)
 	}
 
+	// Fluxer bots (one session per configured instance)
+	fluxerBot, err := fluxer.New(config.Get().Fluxer.Instances, registry)
+	if err != nil {
+		log.Fatalf("[Main] Failed to initialize Fluxer bot: %v", err)
+	}
+
 	// Web panel (Twitch OAuth control panel) - must be before server start
 	web.NewPanelService(func(channel, message string) {
 		twitchBot.Say(channel, message)
@@ -97,6 +104,9 @@ func main() {
 		}
 	}()
 
+	// Run Fluxer instances in background
+	fluxerBot.Start()
+
 	// Graceful shutdown
 	sc := make(chan os.Signal, 1)
 	signal.Notify(sc, syscall.SIGINT, syscall.SIGTERM)
@@ -104,6 +114,7 @@ func main() {
 
 	log.Println("Shutting down...")
 	discordBot.Stop()
+	fluxerBot.Stop()
 	services.ActivityServiceInstance.Close()
 	services.LoggerServiceInstance.Close()
 }
