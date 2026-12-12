@@ -1,20 +1,18 @@
 # pizza-son
 
-pizza's Twitch Chat Bot
+pizza's Twitch (Discord, Fluxer, and maybe more) chat bot.
 
 [Online Documentation](https://pizzason.stumburs.id.lv/docs)
 
+> [!IMPORTANT]
+> As this is a project intended for personal use, I will not be providing any support for this bot. If you want to use it, go ahead! Be warned, there is a lot of jank and very personalized code, so it may not work for you.
+
 ## Requirements
 
-- [Go](https://golang.org/dl/) 1.26+
-- [Ollama](https://ollama.ai) service running
+- [Go](https://golang.org/dl/) (Whatever version is in [go.mod](go.mod)) I'm not going to bother updating this README every time I update.
+- Other stuff.
 
-## Setup
-
-> [!NOTE]
-> This section _might_ get added in the future, but no guarantees. I don't want to spend any time on maintaining this README due to the bot constantly being updated and core systems changing.
-
-## License is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+## This project is licensed under MIT License. See [LICENSE](LICENSE) for details.
 
 ## Support the project
 
