@@ -17,7 +17,7 @@ type StreamerLink struct {
 type Notification struct {
 	TwitchChannel  string `toml:"twitch_channel"`
 	DiscordWebhook string `toml:"discord_webhook"`
-	Message        string `toml:"message"` // Custom ping message, supports {{channel}}, {{game}}, {{title}}. Defaults to "@everyone"
+	Message        string `toml:"message"` // Custom ping message, supports {{channel}}, {{game}}, {{title}}. Defaults to "@everyone". Ping a role with "<@&ROLE_ID>".
 }
 
 // FluxerInstance is one Fluxer instance the bot connects to. Fluxer can be

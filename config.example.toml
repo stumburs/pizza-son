@@ -30,6 +30,10 @@ length_to_generate = 200
 # twitch_channel = "channel_name"
 # discord_webhook = "https://discord.com/api/webhooks/..."
 # message = "{{channel}} is now live playing {{game}}! https://twitch.tv/{{channel}}"
+# Discord does not resolve "@RoleName" typed as plain text. To ping a role, use
+# its ID: message = "<@&123456789012345678> is live!" (Developer Mode -> right
+# click the role -> Copy Role ID). The role must be mentionable, otherwise the
+# mention is rendered but nobody is notified.
 
 [stt]
 # Master switch - disabled by default

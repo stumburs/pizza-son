@@ -302,8 +302,9 @@ func buildLivePayload(info StreamInfo, isUpdate bool, message string) map[string
 	// Uptime updates edit the original message, so keeping the content
 	// (including @everyone) does not ping anyone again.
 	return map[string]any{
-		"content": renderMessage(message, info),
-		"embeds":  []map[string]any{embed},
+		"content":          renderMessage(message, info),
+		"embeds":           []map[string]any{embed},
+		"allowed_mentions": webhookMentions(),
 	}
 }
 
@@ -350,8 +351,9 @@ func buildOfflinePayload(record NotificationRecord) map[string]any {
 	// This is an edit of the original message, so the content can stay as-is
 	// without pinging anyone again.
 	return map[string]any{
-		"content": renderMessage(record.Message, info),
-		"embeds":  []map[string]any{embed},
+		"content":          renderMessage(record.Message, info),
+		"embeds":           []map[string]any{embed},
+		"allowed_mentions": webhookMentions(),
 	}
 }
 
@@ -394,6 +396,13 @@ func renderMessage(message string, info StreamInfo) string {
 		"{{title}}", info.StreamTitle,
 	)
 	return r.Replace(message)
+}
+
+// webhookMentions allows role and @everyone mentions in the configured
+// message. Discord's default for webhook messages only parses user mentions,
+// so a role mention like <@&123> renders but never notifies without this.
+func webhookMentions() map[string]any {
+	return map[string]any{"parse": []string{"users", "roles", "everyone"}}
 }
 
 func formatDuration(d time.Duration) string {

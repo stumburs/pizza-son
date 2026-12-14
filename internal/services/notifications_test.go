@@ -148,6 +148,40 @@ func TestBuildOfflinePayload(t *testing.T) {
 	}
 }
 
+func TestBuildLivePayloadAllowsRoleMentions(t *testing.T) {
+	payload := buildLivePayload(StreamInfo{
+		ChannelName: "someone",
+		ViewerCount: 3,
+	}, false, "<@&1234567890> is live!")
+
+	if payload["content"] != "<@&1234567890> is live!" {
+		t.Fatalf("content = %q", payload["content"])
+	}
+
+	// Discord only parses user mentions for webhooks by default. Roles must be
+	// explicitly allowed or the mention renders without notifying anyone.
+	mentions, ok := payload["allowed_mentions"].(map[string]any)
+	if !ok {
+		t.Fatalf("allowed_mentions = %#v", payload["allowed_mentions"])
+	}
+	parse, ok := mentions["parse"].([]string)
+	if !ok {
+		t.Fatalf("allowed_mentions.parse = %#v", mentions["parse"])
+	}
+	for _, want := range []string{"users", "roles", "everyone"} {
+		found := false
+		for _, got := range parse {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("allowed_mentions.parse = %#v, missing %q", parse, want)
+		}
+	}
+}
+
 func TestWebhookWithQueryPreservesExistingQuery(t *testing.T) {
 	got, err := webhookWithQuery(
 		"https://discord.com/api/webhooks/123/abc?thread_id=456",
