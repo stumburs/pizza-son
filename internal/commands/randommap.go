@@ -56,12 +56,12 @@ func init() {
 	})
 
 	Register(bot.Command{
-		Name:        "randommap",
+		Name:        "gambamap",
 		Description: "Get a random map from this channel's saved map list.",
-		Usage:       "!randommap",
+		Usage:       "!gambamap",
 		Category:    bot.CategoryFun,
 		Examples: []bot.CommandExample{
-			{Input: "!randommap", Output: "MAP-NAME by Author"},
+			{Input: "!gambamap", Output: "MAP-NAME by Author"},
 		},
 		Handler: func(ctx bot.CommandContext) {
 			entry, ok := services.RandomMapServiceInstance.Random(ctx.Message.Channel)
