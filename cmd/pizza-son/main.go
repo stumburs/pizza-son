@@ -38,6 +38,7 @@ func main() {
 	services.NewCounterService()
 	services.NewBertService()
 	services.NewTMKnowledgeService()
+	services.NewRandomMapService()
 
 	// Command registry
 	registry := bot.NewRegistry(config.Get().Bot.Prefix)
