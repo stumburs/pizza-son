@@ -107,6 +107,7 @@ func TestBuildOfflinePayload(t *testing.T) {
 		Info: StreamInfo{
 			ChannelName:  "Someone",
 			GameName:     "Pizza",
+			StreamTitle:  "Making pizza",
 			ThumbnailURL: "https://example.com/thumb-{width}x{height}.jpg",
 		},
 	}
@@ -125,6 +126,10 @@ func TestBuildOfflinePayload(t *testing.T) {
 	description, _ := embed["description"].(string)
 	if !strings.Contains(description, "<t:1700005400:f>") {
 		t.Fatalf("description missing last-live timestamp: %q", description)
+	}
+	wantDescription := "Last live <t:1700005400:f> (<t:1700005400:R>).\nMaking pizza"
+	if description != wantDescription {
+		t.Fatalf("description = %q, want %q", description, wantDescription)
 	}
 
 	fields := fieldsFromEmbed(t, embed)

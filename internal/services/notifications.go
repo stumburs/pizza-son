@@ -324,6 +324,9 @@ func buildOfflinePayload(record NotificationRecord) map[string]any {
 	if !lastLive.IsZero() {
 		description = fmt.Sprintf("Last live <t:%d:f> (<t:%d:R>).", lastLive.Unix(), lastLive.Unix())
 	}
+	if title := strings.TrimSpace(info.StreamTitle); title != "" {
+		description += "\n" + title
+	}
 
 	fields := make([]map[string]any, 0, 3)
 	if info.GameName != "" {
