@@ -1,18 +1,12 @@
 package web
 
 import (
-	"bytes"
 	"encoding/json"
-	"io/fs"
 	"log"
 	"net/http"
-	"os"
 	"pizza-son/internal/services"
-	"pizza-son/internal/webui"
 	"strings"
 	"time"
-
-	"github.com/a-h/templ"
 )
 
 type WebService struct {
@@ -24,12 +18,7 @@ func NewWebService(port string) *WebService {
 }
 
 func (ws *WebService) Start() {
-	staticFS, err := siteFS()
-	if err != nil {
-		log.Fatalf("[Web] Failed to load static files: %v", err)
-	}
 	mux := http.NewServeMux()
-	mux.Handle("/", siteHandler(staticFS))
 
 	// API endpoints
 	mux.HandleFunc("/api/site/summary", enableCORS(ws.handleSiteSummary))
@@ -65,113 +54,12 @@ func (ws *WebService) Start() {
 	mux.HandleFunc("/api/panel/bert/purge", enableCORS(requireSession(ws.handlePanelBertPurge)))
 	mux.HandleFunc("/api/panel/bert/delete-user", enableCORS(requireSession(ws.handlePanelBertDeleteUser)))
 
-	log.Printf("[Web] Starting local dashboard on http://localhost%s/\n", ws.port)
+	log.Printf("[Web] Starting API server on http://localhost%s/\n", ws.port)
 	go func() {
 		if err := http.ListenAndServe(ws.port, gzipMiddleware(mux)); err != nil {
 			log.Fatalf("[Web] Server failed: %v", err)
 		}
 	}()
-}
-
-// siteFS returns the embedded UI in production. PIZZA_SON_DEV=1 serves the
-// files from disk instead so CSS and JS changes do not require a rebuild.
-// Templ pages always need a rebuild because they are compiled into the binary.
-func siteFS() (fs.FS, error) {
-	if os.Getenv("PIZZA_SON_DEV") != "" {
-		return os.DirFS("./internal/webui/public"), nil
-	}
-	return fs.Sub(webui.Files, "public")
-}
-
-// siteHandler serves the templ-rendered pages, embedded CSS/JS assets, and the
-// 404 page.
-func siteHandler(staticFS fs.FS) http.Handler {
-	fileServer := http.FileServerFS(staticFS)
-
-	pages := map[string]templ.Component{
-		"/":          webui.OverviewPage(),
-		"/bertstats": webui.BertsPage(),
-		"/bertle":    webui.BertlePage(),
-		"/quotes":    webui.QuotesPage(),
-		"/docs":      webui.DocsPage(),
-		"/vote":      webui.VotePage(),
-		"/place":     webui.PlacePage(),
-		"/panel":     webui.PanelPage(),
-	}
-	notFound := webui.ErrorPage(http.StatusNotFound)
-	serverError := webui.ErrorPage(http.StatusInternalServerError)
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		pagePath := path
-		if pagePath != "/" {
-			pagePath = strings.TrimSuffix(pagePath, "/")
-		}
-
-		if page, ok := pages[pagePath]; ok {
-			renderPage(w, r, page, http.StatusOK, serverError)
-			return
-		}
-
-		if pagePath == "/berts" {
-			http.Redirect(w, r, "/bertstats", http.StatusMovedPermanently)
-			return
-		}
-
-		if name := strings.TrimPrefix(path, "/"); name != "" {
-			if info, err := fs.Stat(staticFS, name); err == nil && !info.IsDir() {
-				setAssetCacheHeaders(w, r)
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-		}
-
-		renderPage(w, r, notFound, http.StatusNotFound, nil)
-	})
-}
-
-// renderPage renders into a buffer first so a failed template cannot send a
-// half-written page or a 200 with an error body. Normal pages fall back to the
-// 500 page; the error pages themselves fall back to plain text.
-func renderPage(w http.ResponseWriter, r *http.Request, page templ.Component, status int, fallback templ.Component) {
-	w.Header().Set("Cache-Control", "no-cache")
-
-	var buf bytes.Buffer
-	if err := page.Render(r.Context(), &buf); err != nil {
-		log.Printf("[Web] Failed to render %s: %v", r.URL.Path, err)
-		if fallback == nil {
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
-		}
-		buf.Reset()
-		status = http.StatusInternalServerError
-		if err := fallback.Render(r.Context(), &buf); err != nil {
-			log.Printf("[Web] Failed to render 500 page: %v", err)
-			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-			return
-		}
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(status)
-	_, _ = buf.WriteTo(w)
-}
-
-// setAssetCacheHeaders gives versioned asset URLs a long immutable cache. The
-// embedded filesystem has no modification times, so unversioned requests have
-// to revalidate or they could never be cached safely.
-func setAssetCacheHeaders(w http.ResponseWriter, r *http.Request) {
-	if webui.Version == "" || webui.Version == "dev" || os.Getenv("PIZZA_SON_DEV") != "" {
-		w.Header().Set("Cache-Control", "no-cache")
-		return
-	}
-
-	if r.URL.Query().Get("v") == webui.Version {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		return
-	}
-
-	w.Header().Set("Cache-Control", "no-cache")
 }
 
 // All channels, all users

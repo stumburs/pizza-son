@@ -3,7 +3,6 @@ module pizza-son
 go 1.27.5
 
 require (
-	github.com/a-h/templ v0.3.1100
 	github.com/bwmarrin/discordgo v0.29.0
 	github.com/gempir/go-twitch-irc/v4 v4.4.1
 	github.com/invaliduser231/fluxer-go v0.2.0
