@@ -12,7 +12,7 @@ pizza's Twitch (Discord, Fluxer, and maybe more) chat bot.
 - [Go](https://golang.org/dl/) (Whatever version is in [go.mod](go.mod)) I'm not going to bother updating this README every time I update.
 - Other stuff.
 
-## This project is licensed under MIT License. See [LICENSE](LICENSE) for details.
+## This project is licensed under AGPLv3. See [LICENSE](LICENSE) for details.
 
 ## Support the project
 
