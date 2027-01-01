@@ -93,10 +93,7 @@ func (ws *WebService) handlePanelBertOverview(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	services.BertServiceInstance.Mu.RLock()
-	defer services.BertServiceInstance.Mu.RUnlock()
-
-	ch, ok := services.BertServiceInstance.Data[channel]
+	ch, ok := services.BertServiceInstance.ChannelSnapshotWithLog(channel)
 	if !ok {
 		http.Error(w, "Channel not found", http.StatusNotFound)
 		return
@@ -164,10 +161,7 @@ func (ws *WebService) handlePanelBertUser(w http.ResponseWriter, r *http.Request
 		limit = 500
 	}
 
-	services.BertServiceInstance.Mu.RLock()
-	defer services.BertServiceInstance.Mu.RUnlock()
-
-	ch, ok := services.BertServiceInstance.Data[channel]
+	ch, ok := services.BertServiceInstance.ChannelSnapshotWithLog(channel)
 	if !ok {
 		http.Error(w, "Channel not found", http.StatusNotFound)
 		return

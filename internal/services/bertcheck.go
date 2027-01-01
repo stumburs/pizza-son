@@ -1,8 +1,10 @@
 package services
 
 import (
+	"context"
+	"fmt"
 	"log"
-	"pizza-son/internal/store"
+	"pizza-son/internal/storage"
 	"regexp"
 	"slices"
 	"sync"
@@ -70,10 +72,27 @@ type ChannelData struct {
 	ActivationLog        []BertActivation      `json:"activation_log,omitempty"`
 }
 
+// BertRepository is the small storage interface the bert service depends on.
+type BertRepository interface {
+	Path() string
+	EnsureBertChannel(ctx context.Context, platform, channel string) error
+	BertChannelExists(ctx context.Context, platform, channel string) (bool, error)
+	ListBertChannels(ctx context.Context) ([]storage.BertChannelRef, error)
+	ListBertChannelTotals(ctx context.Context) ([]storage.BertChannelTotal, error)
+	ListBertCatalog(ctx context.Context, platform, channel string) ([]string, error)
+	AddBertCatalog(ctx context.Context, platform, channel, name string) (bool, error)
+	RemoveBertCatalog(ctx context.Context, platform, channel, name string) (bool, error)
+	InsertBertActivation(ctx context.Context, platform, channel, username, bert string, timestampNs int64, isZaza, isZazaL, doubleZaza bool) error
+	LoadBertChannelSummary(ctx context.Context, platform, channel string) (storage.BertChannelSummary, bool, error)
+	LoadBertActivationLog(ctx context.Context, platform, channel string) ([]storage.BertActivationRow, error)
+	ReplaceBertChannel(ctx context.Context, platform, channel string, input storage.BertChannelInput) error
+	BackupDatabase(ctx context.Context, dest string) error
+}
+
 type BertService struct {
-	Mu    sync.RWMutex
-	store *store.Store[map[string]*ChannelData]
-	Data  map[string]*ChannelData // channel name -> data
+	Mu   sync.RWMutex
+	repo BertRepository
+	Data map[string]*ChannelData // legacy/in-memory test fallback when repo is nil
 }
 
 type BertStats struct {
@@ -87,22 +106,35 @@ type BertStats struct {
 
 var BertServiceInstance *BertService
 
-func NewBertService() {
-	s := store.New("data/bertcheck/stats.json", &map[string]*ChannelData{})
-	s.EnsureDir()
-	service := &BertService{
-		store: s,
-		Data:  *s.Data(),
+func NewBertService(repo BertRepository) *BertService {
+	service := &BertService{repo: repo}
+	if repo != nil {
+		log.Println("[Bert] Service initialized (SQLite)")
+	} else {
+		log.Println("[Bert] Service initialized")
 	}
-	service.load()
-	BertServiceInstance = service
-	log.Println("[Bert] Service initialized")
+	return service
+}
+
+func (s *BertService) platform(channel string) string {
+	return storage.PlatformForChannel(channel)
 }
 
 func (s *BertService) GetBerts(channel string) []string {
+	if s.repo != nil {
+		names, err := s.repo.ListBertCatalog(context.Background(), s.platform(channel), channel)
+		if err != nil {
+			log.Printf("[Bert] Failed to load berts for %s: %v", channel, err)
+			return []string{}
+		}
+		if names == nil {
+			return []string{}
+		}
+		return names
+	}
+
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
-
 	if d, ok := s.Data[channel]; ok {
 		return d.Berts
 	}
@@ -111,11 +143,27 @@ func (s *BertService) GetBerts(channel string) []string {
 
 // GlobalTotalLocked returns the total number of bert activations across all
 // channels the stats site reports on, i.e. Discord channels are excluded.
-// The caller must hold s.Mu.
+// The caller must hold s.Mu when using the in-memory fallback.
 func (s *BertService) GlobalTotalLocked() int {
+	if s.repo != nil {
+		rows, err := s.repo.ListBertChannelTotals(context.Background())
+		if err != nil {
+			log.Println("[Bert] Failed to load global total:", err)
+			return 0
+		}
+		total := 0
+		for _, row := range rows {
+			if IsDiscordChannel(row.Channel) {
+				continue
+			}
+			total += int(row.Total)
+		}
+		return total
+	}
+
 	total := 0
 	for chName, chData := range s.Data {
-		if IsDiscordChannel(chName) {
+		if IsDiscordChannel(chName) || chData == nil {
 			continue
 		}
 		for _, uStats := range chData.UserStats {
@@ -130,15 +178,23 @@ func (s *BertService) GlobalTotalLocked() int {
 func (s *BertService) RegisterActivation(channel, user, bert string, isZaza, isZazaL, bothZaza bool) int {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
-	s.ensureChannel(channel)
 
+	if s.repo != nil {
+		now := time.Now()
+		if err := s.repo.InsertBertActivation(context.Background(), s.platform(channel), channel, user, bert, now.UnixNano(), isZaza, isZazaL, bothZaza); err != nil {
+			log.Printf("[Bert] Failed to record activation: %v", err)
+		}
+		s.broadcastActivation(channel, user, bert, isZaza, isZazaL)
+		return s.globalTotalNoLock()
+	}
+
+	s.ensureChannel(channel)
 	now := time.Now()
 	dateStr := bertDayKey(now)
 	hourStr := bertHourKey(now)
 
 	chData := s.Data[channel]
 
-	// log channel timeline
 	if chData.DailyActivations == nil {
 		chData.DailyActivations = make(map[string]int)
 	}
@@ -160,7 +216,6 @@ func (s *BertService) RegisterActivation(channel, user, bert string, isZaza, isZ
 		stats.HourlyActivations = make(map[string]int)
 	}
 
-	// fetch or initialize item record
 	record := stats.BertRecords[bert]
 	if record.Count == 0 {
 		record.FirstSeen = now
@@ -181,7 +236,6 @@ func (s *BertService) RegisterActivation(channel, user, bert string, isZaza, isZ
 		stats.TotalDoubleZazas++
 	}
 
-	// save updates back to state
 	stats.BertRecords[bert] = record
 	stats.TotalActivations++
 	stats.DailyActivations[dateStr]++
@@ -189,7 +243,6 @@ func (s *BertService) RegisterActivation(channel, user, bert string, isZaza, isZ
 
 	chData.UserStats[user] = stats
 
-	// keep a per-activation log so admin tools can undo individual events
 	chData.ActivationLog = append(chData.ActivationLog, BertActivation{
 		Username:   user,
 		Bert:       bert,
@@ -199,7 +252,6 @@ func (s *BertService) RegisterActivation(channel, user, bert string, isZaza, isZ
 		DoubleZaza: bothZaza,
 	})
 
-	// record goldenzazabert event
 	if bert == "goldenzazabert" {
 		if chData.GoldenzazabertEvents == nil {
 			chData.GoldenzazabertEvents = []GoldenzazabertEvent{}
@@ -210,7 +262,11 @@ func (s *BertService) RegisterActivation(channel, user, bert string, isZaza, isZ
 		})
 	}
 
-	// look up emote ID and broadcast
+	s.broadcastActivation(channel, user, bert, isZaza, isZazaL)
+	return s.globalTotalNoLock()
+}
+
+func (s *BertService) broadcastActivation(channel, user, bert string, isZaza, isZazaL bool) {
 	var emoteID string
 	var emoteIDs []string
 	if SevenTVServiceInstance != nil {
@@ -224,30 +280,66 @@ func (s *BertService) RegisterActivation(channel, user, bert string, isZaza, isZ
 		}
 	}
 	LiveFeedInstance.Broadcast(user, channel, bert, emoteID, emoteIDs, isZaza, isZazaL)
+}
 
-	s.save()
-	return s.GlobalTotalLocked()
+func (s *BertService) globalTotalNoLock() int {
+	if s.repo != nil {
+		rows, err := s.repo.ListBertChannelTotals(context.Background())
+		if err != nil {
+			log.Println("[Bert] Failed to load global total:", err)
+			return 0
+		}
+		total := 0
+		for _, row := range rows {
+			if IsDiscordChannel(row.Channel) {
+				continue
+			}
+			total += int(row.Total)
+		}
+		return total
+	}
+	total := 0
+	for chName, chData := range s.Data {
+		if IsDiscordChannel(chName) || chData == nil {
+			continue
+		}
+		for _, uStats := range chData.UserStats {
+			total += uStats.TotalActivations
+		}
+	}
+	return total
 }
 
 func (s *BertService) AddBert(channel, name string) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.ensureChannel(channel)
-
-	// prevent duplicates
-	if slices.Contains(s.Data[channel].Berts, name) {
+	if s.repo != nil {
+		if _, err := s.repo.AddBertCatalog(context.Background(), s.platform(channel), channel, name); err != nil {
+			log.Printf("[Bert] Failed to add bert %q to %s: %v", name, channel, err)
+		}
 		return
 	}
 
-	s.Data[channel].Berts = append(s.Data[channel].Berts, name)
-	s.save()
-}
-
-func (s *BertService) RemoveBert(channel, name string) bool {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	s.ensureChannel(channel)
+	if slices.Contains(s.Data[channel].Berts, name) {
+		return
+	}
+	s.Data[channel].Berts = append(s.Data[channel].Berts, name)
+}
 
+func (s *BertService) RemoveBert(channel, name string) bool {
+	if s.repo != nil {
+		removed, err := s.repo.RemoveBertCatalog(context.Background(), s.platform(channel), channel, name)
+		if err != nil {
+			log.Printf("[Bert] Failed to remove bert %q from %s: %v", name, channel, err)
+			return false
+		}
+		return removed
+	}
+
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	s.ensureChannel(channel)
 	originalLen := len(s.Data[channel].Berts)
 	newBerts := []string{}
 	for _, b := range s.Data[channel].Berts {
@@ -255,18 +347,28 @@ func (s *BertService) RemoveBert(channel, name string) bool {
 			newBerts = append(newBerts, b)
 		}
 	}
-
 	s.Data[channel].Berts = newBerts
-	s.save()
 	return len(newBerts) < originalLen
 }
 
 func (s *BertService) GetUserStats(channel, user string) BertStats {
+	if s.repo != nil {
+		summary, ok, err := s.repo.LoadBertChannelSummary(context.Background(), s.platform(channel), channel)
+		if err != nil {
+			log.Printf("[Bert] Failed to load channel %s: %v", channel, err)
+			return BertStats{}
+		}
+		if !ok {
+			return BertStats{}
+		}
+		return bertStatsFromSummary(summary, user)
+	}
+
 	s.Mu.RLock()
 	defer s.Mu.RUnlock()
 
 	data, ok := s.Data[channel]
-	if !ok {
+	if !ok || data == nil {
 		return BertStats{}
 	}
 
@@ -275,7 +377,6 @@ func (s *BertService) GetUserStats(channel, user string) BertStats {
 		activeBerts[b] = true
 	}
 
-	// totals count every recorded activation, same as the stats site
 	channelTotal := 0
 	for _, uStats := range data.UserStats {
 		channelTotal += uStats.TotalActivations
@@ -289,7 +390,6 @@ func (s *BertService) GetUserStats(channel, user string) BertStats {
 		}
 	}
 
-	// collection progress only counts currently active berts, same as the stats site
 	bestBert, max := "", -1
 	collectedBerts := 0
 	for bert, record := range stats.BertRecords {
@@ -312,6 +412,57 @@ func (s *BertService) GetUserStats(channel, user string) BertStats {
 	}
 }
 
+func bertStatsFromSummary(summary storage.BertChannelSummary, user string) BertStats {
+	activeBerts := make(map[string]bool, len(summary.Berts))
+	for _, b := range summary.Berts {
+		activeBerts[b] = true
+	}
+
+	channelTotal := 0
+	found := false
+	for _, u := range summary.Users {
+		channelTotal += u.TotalActivations
+		if u.Username == user {
+			found = true
+		}
+	}
+	if !found {
+		return BertStats{
+			TotalBerts:             len(summary.Berts),
+			ChannelTotalBertchecks: channelTotal,
+		}
+	}
+	totalActivations := 0
+	for _, u := range summary.Users {
+		if u.Username == user {
+			totalActivations = u.TotalActivations
+			break
+		}
+	}
+	bestBert, max := "", -1
+	collected := 0
+	for _, rec := range summary.Records {
+		if rec.Username != user {
+			continue
+		}
+		if rec.Count > max {
+			max = rec.Count
+			bestBert = rec.Bert
+		}
+		if activeBerts[rec.Bert] {
+			collected++
+		}
+	}
+	return BertStats{
+		TotalBertchecks:        totalActivations,
+		MostCommonBert:         bestBert,
+		MostCommonCount:        max,
+		BertsCollectedOutOfAll: collected,
+		TotalBerts:             len(summary.Berts),
+		ChannelTotalBertchecks: channelTotal,
+	}
+}
+
 func (s *BertService) ensureChannel(channel string) {
 	if _, ok := s.Data[channel]; !ok {
 		s.Data[channel] = &ChannelData{
@@ -323,50 +474,286 @@ func (s *BertService) ensureChannel(channel string) {
 	}
 }
 
-func (s *BertService) save() {
-	if s.store == nil {
-		return
+// SnapshotChannels returns all channels as combined ChannelData. The
+// production path reads aggregates from SQLite; the in-memory fallback is
+// kept for existing tests that construct a service with Data directly.
+func (s *BertService) SnapshotChannels() map[string]*ChannelData {
+	if s == nil {
+		return nil
 	}
-	_ = s.store.Save()
+	if s.repo == nil {
+		return s.Data
+	}
+
+	ctx := context.Background()
+	channels, err := s.repo.ListBertChannels(ctx)
+	if err != nil {
+		log.Println("[Bert] Failed to list channels:", err)
+		return map[string]*ChannelData{}
+	}
+	out := make(map[string]*ChannelData, len(channels))
+	for _, ref := range channels {
+		summary, ok, err := s.repo.LoadBertChannelSummary(ctx, ref.Platform, ref.Channel)
+		if err != nil {
+			log.Printf("[Bert] Failed to load channel %s: %v", ref.Channel, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		out[ref.Channel] = channelDataFromSummary(summary, nil)
+	}
+	return out
 }
 
-func (s *BertService) load() {
-	if _, err := s.store.LoadIfExists(); err != nil {
-		return
+func (s *BertService) ChannelSnapshot(channel string) (*ChannelData, bool) {
+	return s.channelSnapshot(channel, false)
+}
+
+func (s *BertService) ChannelSnapshotWithLog(channel string) (*ChannelData, bool) {
+	return s.channelSnapshot(channel, true)
+}
+
+func (s *BertService) channelSnapshot(channel string, withLog bool) (*ChannelData, bool) {
+	if s == nil {
+		return nil, false
+	}
+	if s.repo == nil {
+		s.Mu.RLock()
+		defer s.Mu.RUnlock()
+		ch, ok := s.Data[channel]
+		return ch, ok && ch != nil
 	}
 
-	// automated migrating
-	migrated := false
-	now := time.Now()
+	ctx := context.Background()
+	platform := s.platform(channel)
+	summary, ok, err := s.repo.LoadBertChannelSummary(ctx, platform, channel)
+	if err != nil {
+		log.Printf("[Bert] Failed to load channel %s: %v", channel, err)
+		return nil, false
+	}
+	if !ok {
+		return nil, false
+	}
+	var logRows []storage.BertActivationRow
+	if withLog {
+		logRows, err = s.repo.LoadBertActivationLog(ctx, platform, channel)
+		if err != nil {
+			log.Printf("[Bert] Failed to load activation log for %s: %v", channel, err)
+			return nil, false
+		}
+	}
+	return channelDataFromSummary(summary, logRows), true
+}
 
-	for chName, chData := range s.Data {
-		for username, stats := range chData.UserStats {
-			// check if contains legacy counter maps
-			if len(stats.BertCounts) > 0 {
-				if stats.BertRecords == nil {
-					stats.BertRecords = make(map[string]BertRecord)
-				}
+func channelDataFromSummary(summary storage.BertChannelSummary, logRows []storage.BertActivationRow) *ChannelData {
+	ch := &ChannelData{
+		Berts:                append([]string{}, summary.Berts...),
+		UserStats:            make(map[string]UserStats),
+		DailyActivations:     make(map[string]int, len(summary.ChannelDays)),
+		HourlyActivations:    make(map[string]int, len(summary.ChannelHours)),
+		GoldenzazabertEvents: make([]GoldenzazabertEvent, 0, len(summary.GoldEvents)),
+	}
+	if ch.Berts == nil {
+		ch.Berts = []string{}
+	}
+	for key, count := range summary.ChannelDays {
+		ch.DailyActivations[key] = count
+	}
+	for key, count := range summary.ChannelHours {
+		ch.HourlyActivations[key] = count
+	}
+	for _, u := range summary.Users {
+		stats := ch.UserStats[u.Username]
+		stats.TotalActivations = u.TotalActivations
+		stats.TotalZazas = u.TotalZazas
+		stats.TotalZazaLs = u.TotalZazaLs
+		stats.TotalDoubleZazas = u.TotalDoubleZazas
+		if stats.BertRecords == nil {
+			stats.BertRecords = make(map[string]BertRecord)
+		}
+		if stats.DailyActivations == nil {
+			stats.DailyActivations = make(map[string]int)
+		}
+		if stats.HourlyActivations == nil {
+			stats.HourlyActivations = make(map[string]int)
+		}
+		ch.UserStats[u.Username] = stats
+	}
+	for _, rec := range summary.Records {
+		stats := ch.UserStats[rec.Username]
+		if stats.BertRecords == nil {
+			stats.BertRecords = make(map[string]BertRecord)
+		}
+		if stats.DailyActivations == nil {
+			stats.DailyActivations = make(map[string]int)
+		}
+		if stats.HourlyActivations == nil {
+			stats.HourlyActivations = make(map[string]int)
+		}
+		stats.BertRecords[rec.Bert] = BertRecord{
+			Count:           rec.Count,
+			ZazaCount:       rec.ZazaCount,
+			ZazaLCount:      rec.ZazaLCount,
+			DoubleZazaCount: rec.DoubleZazaCount,
+			FirstSeen:       timeFromNsPtr(rec.FirstSeenNs),
+			LastSeen:        timeFromNsPtr(rec.LastSeenNs),
+		}
+		ch.UserStats[rec.Username] = stats
+	}
+	for username, hours := range summary.UserHours {
+		stats := ch.UserStats[username]
+		if stats.BertRecords == nil {
+			stats.BertRecords = make(map[string]BertRecord)
+		}
+		if stats.DailyActivations == nil {
+			stats.DailyActivations = make(map[string]int)
+		}
+		if stats.HourlyActivations == nil {
+			stats.HourlyActivations = make(map[string]int)
+		}
+		for key, count := range hours {
+			stats.HourlyActivations[key] = count
+		}
+		ch.UserStats[username] = stats
+	}
+	for username, days := range summary.UserDays {
+		stats := ch.UserStats[username]
+		if stats.BertRecords == nil {
+			stats.BertRecords = make(map[string]BertRecord)
+		}
+		if stats.DailyActivations == nil {
+			stats.DailyActivations = make(map[string]int)
+		}
+		if stats.HourlyActivations == nil {
+			stats.HourlyActivations = make(map[string]int)
+		}
+		for key, count := range days {
+			stats.DailyActivations[key] = count
+		}
+		ch.UserStats[username] = stats
+	}
+	for _, event := range summary.GoldEvents {
+		ch.GoldenzazabertEvents = append(ch.GoldenzazabertEvents, GoldenzazabertEvent{
+			Username:  event.Username,
+			Timestamp: time.Unix(0, event.TimestampNs).In(time.Local),
+		})
+	}
+	if logRows != nil {
+		ch.ActivationLog = make([]BertActivation, 0, len(logRows))
+		for _, row := range logRows {
+			ch.ActivationLog = append(ch.ActivationLog, BertActivation{
+				Username:   row.Username,
+				Bert:       row.Bert,
+				Timestamp:  time.Unix(0, row.TimestampNs).In(time.Local),
+				IsZaza:     row.IsZaza,
+				IsZazaL:    row.IsZazaL,
+				DoubleZaza: row.DoubleZaza,
+			})
+		}
+	}
+	return ch
+}
 
-				for legacyBert, count := range stats.BertCounts {
-					stats.BertRecords[legacyBert] = BertRecord{
-						Count:     count,
-						ZazaCount: 0,
-						FirstSeen: now,
-						LastSeen:  now,
-					}
-				}
+func timeFromNsPtr(ns *int64) time.Time {
+	if ns == nil {
+		return time.Time{}
+	}
+	return time.Unix(0, *ns).In(time.Local)
+}
 
-				// nullify legacy fields
-				stats.BertCounts = nil
-				chData.UserStats[username] = stats
-				migrated = true
+func nsPtrFromTime(t time.Time) *int64 {
+	if t.IsZero() {
+		return nil
+	}
+	ns := t.UnixNano()
+	return &ns
+}
+
+func bertChannelInputFromData(ch *ChannelData) storage.BertChannelInput {
+	input := storage.BertChannelInput{
+		Berts:                append([]string{}, ch.Berts...),
+		UserStats:            make(map[string]storage.BertUserInput, len(ch.UserStats)),
+		DailyActivations:     copyIntMap(ch.DailyActivations),
+		HourlyActivations:    copyIntMap(ch.HourlyActivations),
+		GoldenzazabertEvents: make([]storage.BertGoldEvent, 0, len(ch.GoldenzazabertEvents)),
+		ActivationLog:        make([]storage.BertActivationInput, 0, len(ch.ActivationLog)),
+	}
+	for user, stats := range ch.UserStats {
+		u := storage.BertUserInput{
+			TotalActivations:  stats.TotalActivations,
+			TotalZazas:        stats.TotalZazas,
+			TotalZazaLs:       stats.TotalZazaLs,
+			TotalDoubleZazas:  stats.TotalDoubleZazas,
+			BertRecords:       make(map[string]storage.BertRecordInput, len(stats.BertRecords)),
+			DailyActivations:  copyIntMap(stats.DailyActivations),
+			HourlyActivations: copyIntMap(stats.HourlyActivations),
+		}
+		for bert, rec := range stats.BertRecords {
+			u.BertRecords[bert] = storage.BertRecordInput{
+				Count:           rec.Count,
+				ZazaCount:       rec.ZazaCount,
+				ZazaLCount:      rec.ZazaLCount,
+				DoubleZazaCount: rec.DoubleZazaCount,
+				FirstSeenNs:     nsPtrFromTime(rec.FirstSeen),
+				LastSeenNs:      nsPtrFromTime(rec.LastSeen),
 			}
 		}
-		s.Data[chName] = chData
+		input.UserStats[user] = u
 	}
+	for _, event := range ch.GoldenzazabertEvents {
+		ns := event.Timestamp.UnixNano()
+		input.GoldenzazabertEvents = append(input.GoldenzazabertEvents, storage.BertGoldEvent{
+			Username: event.Username, TimestampNs: ns,
+		})
+	}
+	for _, activation := range ch.ActivationLog {
+		input.ActivationLog = append(input.ActivationLog, storage.BertActivationInput{
+			Username:    activation.Username,
+			Bert:        activation.Bert,
+			TimestampNs: activation.Timestamp.UnixNano(),
+			IsZaza:      activation.IsZaza,
+			IsZazaL:     activation.IsZazaL,
+			DoubleZaza:  activation.DoubleZaza,
+		})
+	}
+	return input
+}
 
-	if migrated {
-		log.Println("[Bert] Legacy database records successfully transformed to new timeline format!")
-		s.save()
+func copyIntMap(src map[string]int) map[string]int {
+	out := make(map[string]int, len(src))
+	for k, v := range src {
+		out[k] = v
 	}
+	return out
+}
+
+func (s *BertService) persistChannel(channel string, data *ChannelData) error {
+	if s.repo == nil {
+		return nil
+	}
+	return s.repo.ReplaceBertChannel(context.Background(), s.platform(channel), channel, bertChannelInputFromData(data))
+}
+
+func (s *BertService) adminBackupPath() (string, error) {
+	if s.repo == nil {
+		return "", nil
+	}
+	path := s.repo.Path()
+	if path == "" {
+		return "", nil
+	}
+	return fmt.Sprintf("%s.bak-%s", path, time.Now().Format("20060102-150405.000000000")), nil
+}
+
+func (s *BertService) backupForAdminChange() (string, error) {
+	dest, err := s.adminBackupPath()
+	if err != nil || dest == "" {
+		return dest, err
+	}
+	if err := s.repo.BackupDatabase(context.Background(), dest); err != nil {
+		return "", err
+	}
+	log.Printf("[Bert] Admin backup written to %s", dest)
+	return dest, nil
 }

@@ -76,8 +76,8 @@ func TestOpenAppliesMigrationsAndPragmas(t *testing.T) {
 	if err := db.SQL().QueryRow("SELECT MAX(version_id) FROM goose_db_version").Scan(&version); err != nil {
 		t.Fatalf("goose version: %v", err)
 	}
-	if version != 1 {
-		t.Errorf("migration version = %d, want 1", version)
+	if version != 2 {
+		t.Errorf("migration version = %d, want 2", version)
 	}
 }
 

@@ -244,10 +244,7 @@ func collectBertTotals(berts *services.BertService) (map[string]int, map[string]
 		return byChannel, usage
 	}
 
-	berts.Mu.RLock()
-	defer berts.Mu.RUnlock()
-
-	for name, data := range berts.Data {
+	for name, data := range berts.SnapshotChannels() {
 		if data == nil || services.IsDiscordChannel(name) {
 			continue
 		}

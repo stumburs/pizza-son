@@ -1,0 +1,13 @@
+version: "2"
+sql:
+  - engine: "sqlite"
+    queries: "internal/storage/queries"
+    schema: "internal/storage/migrations"
+    gen:
+      go:
+        package: "storage"
+        out: "internal/storage"
+        sql_package: "database/sql"
+        emit_interface: false
+        emit_empty_slices: true
+        emit_json_tags: false

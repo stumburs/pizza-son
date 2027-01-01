@@ -2,7 +2,6 @@ package services
 
 import (
 	"path/filepath"
-	"pizza-son/internal/store"
 	"strings"
 	"testing"
 	"time"
@@ -571,17 +570,8 @@ func TestApproxPurgeWarnsWhenCountExceedsAvailable(t *testing.T) {
 }
 
 func TestAdminApproxPurgePersistsAndBacksUp(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "stats.json")
 	data := map[string]*ChannelData{"testchannel": approxTestChannel()}
-	st := store.New(path, &data)
-	if err := st.EnsureDir(); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Save(); err != nil {
-		t.Fatal(err)
-	}
-
-	s := &BertService{store: st, Data: data}
+	s, _, path := newBertTestService(t, data)
 	base := approxBase()
 	result, err := s.PurgeUserActivationsApprox("testchannel", PurgeOptions{
 		User: "alice",
@@ -603,15 +593,14 @@ func TestAdminApproxPurgePersistsAndBacksUp(t *testing.T) {
 		t.Fatalf("backups = %d, want 1", len(backups))
 	}
 
-	var reloaded map[string]*ChannelData
-	reloadedStore := store.New(path, &reloaded)
-	if _, err := reloadedStore.LoadIfExists(); err != nil {
-		t.Fatal(err)
+	reloaded, ok := s.ChannelSnapshot("testchannel")
+	if !ok {
+		t.Fatal("reloaded channel not found")
 	}
-	if _, exists := reloaded["testchannel"].UserStats["alice"]; exists {
+	if _, exists := reloaded.UserStats["alice"]; exists {
 		t.Error("alice should be gone from the saved stats")
 	}
-	if _, exists := reloaded["testchannel"].UserStats["bob"]; !exists {
+	if _, exists := reloaded.UserStats["bob"]; !exists {
 		t.Error("bob should still be saved")
 	}
 }

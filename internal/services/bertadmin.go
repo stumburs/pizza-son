@@ -1,10 +1,9 @@
 package services
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"log"
-	"os"
 	"time"
 )
 
@@ -311,26 +310,42 @@ func (s *BertService) PurgeUserActivationsApprox(channel string, opts PurgeOptio
 	})
 }
 
-// adminPurge locks the service, backs up the stats file and runs a purge
+// adminPurge locks the service, backs up the database and runs a purge
 // function. The save only happens when something was removed.
 func (s *BertService) adminPurge(channel, action string, purge func(*ChannelData) (PurgeResult, error)) (PurgeResult, error) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
-	ch, ok := s.Data[channel]
-	if !ok {
-		return PurgeResult{}, fmt.Errorf("channel %q not found", channel)
-	}
-	if err := s.backupForAdminChange(); err != nil {
-		return PurgeResult{}, fmt.Errorf("backup stats before %s: %w", action, err)
+	if s.repo != nil {
+		ch, ok, err := s.loadChannelForAdminLocked(channel)
+		if err != nil {
+			return PurgeResult{}, err
+		}
+		if !ok {
+			return PurgeResult{}, fmt.Errorf("channel %q not found", channel)
+		}
+		if _, err := s.backupForAdminChange(); err != nil {
+			return PurgeResult{}, fmt.Errorf("backup stats before %s: %w", action, err)
+		}
+		result, err := purge(ch)
+		if err != nil {
+			return result, err
+		}
+		if result.Removed > 0 {
+			if err := s.persistChannel(channel, ch); err != nil {
+				return result, fmt.Errorf("persist %s: %w", action, err)
+			}
+		}
+		return result, nil
 	}
 
+	ch, ok := s.Data[channel]
+	if !ok || ch == nil {
+		return PurgeResult{}, fmt.Errorf("channel %q not found", channel)
+	}
 	result, err := purge(ch)
 	if err != nil {
 		return result, err
-	}
-	if result.Removed > 0 {
-		s.save()
 	}
 	return result, nil
 }
@@ -341,43 +356,46 @@ func (s *BertService) RemoveUser(channel, user string) (int, error) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
+	if s.repo != nil {
+		ch, ok, err := s.loadChannelForAdminLocked(channel)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("channel %q not found", channel)
+		}
+		if _, err := s.backupForAdminChange(); err != nil {
+			return 0, fmt.Errorf("backup stats before deleting user: %w", err)
+		}
+		removed, err := RemoveUser(ch, user)
+		if err != nil {
+			return 0, err
+		}
+		if err := s.persistChannel(channel, ch); err != nil {
+			return 0, err
+		}
+		return removed, nil
+	}
+
 	ch, ok := s.Data[channel]
-	if !ok {
+	if !ok || ch == nil {
 		return 0, fmt.Errorf("channel %q not found", channel)
 	}
-	if err := s.backupForAdminChange(); err != nil {
-		return 0, fmt.Errorf("backup stats before deleting user: %w", err)
-	}
-
-	removed, err := RemoveUser(ch, user)
-	if err != nil {
-		return 0, err
-	}
-	s.save()
-	return removed, nil
+	return RemoveUser(ch, user)
 }
 
-// backupForAdminChange copies the current stats file next to itself so a
-// destructive panel action can be undone manually. A missing file is fine:
-// there is nothing to back up yet.
-func (s *BertService) backupForAdminChange() error {
-	if s.store == nil {
-		return nil
-	}
-
-	path := s.store.Path()
-	data, err := os.ReadFile(path)
+func (s *BertService) loadChannelForAdminLocked(channel string) (*ChannelData, bool, error) {
+	platform := s.platform(channel)
+	summary, ok, err := s.repo.LoadBertChannelSummary(context.Background(), platform, channel)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
+		return nil, false, err
 	}
-
-	backupPath := fmt.Sprintf("%s.bak-%s", path, time.Now().Format("20060102-150405.000000000"))
-	if err := os.WriteFile(backupPath, data, 0644); err != nil {
-		return err
+	if !ok {
+		return nil, false, nil
 	}
-	log.Printf("[Bert] Admin backup written to %s", backupPath)
-	return nil
+	logRows, err := s.repo.LoadBertActivationLog(context.Background(), platform, channel)
+	if err != nil {
+		return nil, false, err
+	}
+	return channelDataFromSummary(summary, logRows), true, nil
 }

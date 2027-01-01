@@ -64,8 +64,7 @@ func (ws *WebService) Start() {
 
 // All channels, all users
 func (ws *WebService) handleGlobalStats(w http.ResponseWriter, r *http.Request) {
-	services.BertServiceInstance.Mu.RLock()
-	defer services.BertServiceInstance.Mu.RUnlock()
+	channels := services.BertServiceInstance.SnapshotChannels()
 
 	// same source of truth as the milestone counter
 	totalActivations := services.BertServiceInstance.GlobalTotalLocked()
@@ -79,7 +78,7 @@ func (ws *WebService) handleGlobalStats(w http.ResponseWriter, r *http.Request) 
 	firstPersonPerBert := make(map[string]map[string]any) // channel -> bert -> {user, timestamp}
 	var allGoldenzazabertEvents []map[string]any
 
-	for chName, chData := range services.BertServiceInstance.Data {
+	for chName, chData := range channels {
 		if services.IsDiscordChannel(chName) {
 			continue
 		}
@@ -136,7 +135,7 @@ func (ws *WebService) handleGlobalStats(w http.ResponseWriter, r *http.Request) 
 	}
 
 	channelCount := 0
-	for ch := range services.BertServiceInstance.Data {
+	for ch := range channels {
 		if !services.IsDiscordChannel(ch) {
 			channelCount++
 		}
@@ -166,10 +165,7 @@ func (ws *WebService) handleChannelStats(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	services.BertServiceInstance.Mu.RLock()
-	defer services.BertServiceInstance.Mu.RUnlock()
-
-	data, ok := services.BertServiceInstance.Data[channel]
+	data, ok := services.BertServiceInstance.ChannelSnapshot(channel)
 	if !ok {
 		http.Error(w, "Channel not found", http.StatusNotFound)
 		return
@@ -240,9 +236,7 @@ func (ws *WebService) handleUserStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	services.BertServiceInstance.Mu.RLock()
-	defer services.BertServiceInstance.Mu.RUnlock()
-
+	channels := services.BertServiceInstance.SnapshotChannels()
 	globalTotal := 0
 	globalZazas := 0
 	globalZazaLs := 0
@@ -250,7 +244,7 @@ func (ws *WebService) handleUserStats(w http.ResponseWriter, r *http.Request) {
 	channelBreakdown := make(map[string]any)
 
 	// loop through all channels to see where this user exists
-	for chName, chData := range services.BertServiceInstance.Data {
+	for chName, chData := range channels {
 		if services.IsDiscordChannel(chName) {
 			continue
 		}

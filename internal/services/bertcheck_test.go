@@ -1,8 +1,6 @@
 package services
 
 import (
-	"path/filepath"
-	"pizza-son/internal/store"
 	"testing"
 	"time"
 )
@@ -79,11 +77,7 @@ func TestGlobalTotalExcludesDiscordChannels(t *testing.T) {
 }
 
 func TestRegisterActivationReturnsSiteGlobalTotal(t *testing.T) {
-	st := store.New(filepath.Join(t.TempDir(), "stats.json"), &map[string]*ChannelData{})
-	if err := st.EnsureDir(); err != nil {
-		t.Fatal(err)
-	}
-	s := &BertService{store: st, Data: *st.Data()}
+	s, _, _ := newBertTestService(t, map[string]*ChannelData{})
 
 	// Discord activations are not part of the global total the site reports
 	if got := s.RegisterActivation("123456789012345678", "alice", "<a:bert:1>", false, false, false); got != 0 {
@@ -101,17 +95,17 @@ func TestRegisterActivationReturnsSiteGlobalTotal(t *testing.T) {
 }
 
 func TestRegisterActivationLogsEveryActivation(t *testing.T) {
-	st := store.New(filepath.Join(t.TempDir(), "stats.json"), &map[string]*ChannelData{})
-	if err := st.EnsureDir(); err != nil {
-		t.Fatal(err)
-	}
-	s := &BertService{store: st, Data: *st.Data()}
+	s, _, _ := newBertTestService(t, map[string]*ChannelData{})
 
 	before := time.Now().Add(-time.Second)
 	s.RegisterActivation("sir_lysergium", "alice", "bertnard", true, false, false)
 	s.RegisterActivation("sir_lysergium", "bob", "beert", false, true, false)
 
-	log := s.Data["sir_lysergium"].ActivationLog
+	ch, ok := s.ChannelSnapshotWithLog("sir_lysergium")
+	if !ok {
+		t.Fatal("channel snapshot not found")
+	}
+	log := ch.ActivationLog
 	if len(log) != 2 {
 		t.Fatalf("activation log has %d entries, want 2", len(log))
 	}

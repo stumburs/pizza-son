@@ -2,7 +2,6 @@ package services
 
 import (
 	"path/filepath"
-	"pizza-son/internal/store"
 	"testing"
 	"time"
 )
@@ -253,17 +252,8 @@ func TestRemoveUser(t *testing.T) {
 }
 
 func TestAdminPurgePersistsAndBacksUp(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "stats.json")
 	data := map[string]*ChannelData{"testchannel": purgeTestChannel()}
-	st := store.New(path, &data)
-	if err := st.EnsureDir(); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Save(); err != nil {
-		t.Fatal(err)
-	}
-
-	s := &BertService{store: st, Data: data}
+	s, _, path := newBertTestService(t, data)
 	base := time.Date(2026, 10, 31, 12, 0, 0, 0, time.Local)
 	result, err := s.PurgeUserActivations("testchannel", PurgeOptions{
 		User: "alice",
@@ -285,12 +275,11 @@ func TestAdminPurgePersistsAndBacksUp(t *testing.T) {
 		t.Fatalf("backups = %d, want 1", len(backups))
 	}
 
-	var reloaded map[string]*ChannelData
-	reloadedStore := store.New(path, &reloaded)
-	if _, err := reloadedStore.LoadIfExists(); err != nil {
-		t.Fatal(err)
+	reloaded, ok := s.ChannelSnapshot("testchannel")
+	if !ok {
+		t.Fatal("reloaded channel not found")
 	}
-	if got := reloaded["testchannel"].UserStats["alice"].TotalActivations; got != 1 {
+	if got := reloaded.UserStats["alice"].TotalActivations; got != 1 {
 		t.Errorf("saved alice total = %d, want 1", got)
 	}
 }

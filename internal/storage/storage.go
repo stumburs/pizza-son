@@ -21,6 +21,7 @@ import (
 type DB struct {
 	path string
 	sql  *sql.DB
+	q    *Queries
 }
 
 // Open opens the SQLite database at path, applies pending migrations and
@@ -49,7 +50,7 @@ func Open(path string) (*DB, error) {
 	sqlDB.SetMaxIdleConns(1)
 	sqlDB.SetConnMaxLifetime(0)
 
-	db := &DB{path: absPath, sql: sqlDB}
+	db := &DB{path: absPath, sql: sqlDB, q: New(sqlDB)}
 	if err := sqlDB.Ping(); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping database: %w", err)

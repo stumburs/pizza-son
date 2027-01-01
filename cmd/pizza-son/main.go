@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"pizza-son/internal/bot"
 	"pizza-son/internal/commands"
 	"pizza-son/internal/config"
@@ -11,13 +12,27 @@ import (
 	"pizza-son/internal/platform/fluxer"
 	"pizza-son/internal/platform/twitch"
 	"pizza-son/internal/services"
+	"pizza-son/internal/storage"
 	"pizza-son/internal/web"
 	"syscall"
 	"time"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+		os.Exit(runMigrate(os.Args[2:]))
+	}
 	config.Load("config.toml")
+
+	dbPath := os.Getenv("PIZZA_SON_DB")
+	if dbPath == "" {
+		dbPath = filepath.Join("data", "pizza-son.db")
+	}
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		log.Fatalf("[Storage] Failed to open database %s: %v", dbPath, err)
+	}
+	defer db.Close()
 
 	// Services
 	services.NewTwitchService()
@@ -36,7 +51,7 @@ func main() {
 	services.NewSevenTVService()
 	services.NewNotificationService()
 	services.NewCounterService()
-	services.NewBertService()
+	services.BertServiceInstance = services.NewBertService(db)
 	services.NewTMKnowledgeService()
 	services.NewRandomMapService()
 
