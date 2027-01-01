@@ -1,12 +1,10 @@
 package services
 
 import (
-	"bufio"
-	"encoding/json"
-	"os"
+	"context"
 	"path/filepath"
 	"pizza-son/internal/models"
-	"strings"
+	"pizza-son/internal/storage"
 	"testing"
 	"time"
 )
@@ -23,13 +21,22 @@ func testActivityMessage(channel, name, text string) models.Message {
 	}
 }
 
+func newActivityTestDB(t *testing.T) (*storage.DB, *ActivityService) {
+	t.Helper()
+	db, err := storage.Open(filepath.Join(t.TempDir(), "pizza-son.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db, newActivityService(db)
+}
+
 func TestActivityServiceRecordsAndAggregates(t *testing.T) {
-	dir := t.TempDir()
-	svc := newActivityService(dir, 0)
+	db, svc := newActivityTestDB(t)
 	defer svc.Close()
 
 	at := func(hour, minute int) time.Time {
-		return time.Date(2026, 10, 25, hour, minute, 0, 0, time.UTC)
+		return time.Date(2026, 10, 25, hour, minute, 0, 0, time.Local)
 	}
 
 	now := at(13, 5)
@@ -116,50 +123,26 @@ func TestActivityServiceRecordsAndAggregates(t *testing.T) {
 		t.Errorf("global channel summary = %#v", global.Channels["pizza_tm"])
 	}
 
-	// close flushes aggregates and the daily event log
 	svc.Close()
 
-	eventPath := filepath.Join(dir, activityEventsDir, "events-2026-10-25.jsonl")
-	file, err := os.Open(eventPath)
+	events, err := db.ListActivityEvents(context.Background())
 	if err != nil {
-		t.Fatalf("open event log: %v", err)
-	}
-	defer file.Close()
-
-	var events []ActivityEvent
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := scanner.Text()
-		// Message content belongs to the existing logger, not the activity log.
-		if strings.Contains(line, `"message":`) || strings.Contains(line, `"display_name":`) {
-			t.Errorf("activity event duplicates message content: %s", line)
-		}
-		var ev ActivityEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			t.Fatalf("decode event: %v", err)
-		}
-		events = append(events, ev)
-	}
-	if err := scanner.Err(); err != nil {
-		t.Fatalf("read event log: %v", err)
+		t.Fatal(err)
 	}
 	if len(events) != 4 {
 		t.Fatalf("events = %d, want 4", len(events))
 	}
-	if events[1].Kind != ActivityCommand || events[1].Target != "bertcheck" {
+	if events[1].Kind != string(ActivityCommand) || events[1].Target != "bertcheck" {
 		t.Errorf("second event = %#v, want bertcheck command", events[1])
 	}
-	if events[2].Kind != ActivityListener || events[2].Target != "bert" {
+	if events[2].Kind != string(ActivityListener) || events[2].Target != "bert" {
 		t.Errorf("third event = %#v, want bert listener", events[2])
 	}
 	if !events[3].IsCommand {
 		t.Error("fourth event should be flagged as a command message")
 	}
 
-	// aggregates survive a restart
-	reloaded := newActivityService(dir, 0)
-	defer reloaded.Close()
-
+	reloaded := newActivityService(db)
 	channel, ok = reloaded.ChannelStats("pizza_tm")
 	if !ok {
 		t.Fatal("reloaded channel stats not found")
@@ -169,74 +152,6 @@ func TestActivityServiceRecordsAndAggregates(t *testing.T) {
 	}
 	if channel.CommandUsage["bertcheck"] != 1 || channel.ListenerUsage["bert"] != 1 {
 		t.Errorf("reloaded usage = %#v / %#v", channel.CommandUsage, channel.ListenerUsage)
-	}
-}
-
-func TestActivityServiceMigratesListenerStats(t *testing.T) {
-	dir := t.TempDir()
-
-	legacy := struct {
-		Channels map[string]*ChannelActivity `json:"channels"`
-	}{
-		Channels: map[string]*ChannelActivity{
-			"testchannel": {
-				Platform:  models.PlatformTwitch,
-				Messages:  ActivityMetric{Total: 5},
-				Listeners: ActivityMetric{Total: 27},
-				ListenerUsage: map[string]int{
-					"noop": 27,
-				},
-				Users: map[string]*ActivityUser{
-					"alice": {
-						Messages:            5,
-						ListenerActivations: 27,
-					},
-				},
-			},
-		},
-	}
-	raw, err := json.Marshal(legacy)
-	if err != nil {
-		t.Fatalf("marshal old stats: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, activityStatsFile), raw, 0644); err != nil {
-		t.Fatalf("write old stats: %v", err)
-	}
-
-	svc := newActivityService(dir, 0)
-	defer svc.Close()
-
-	channel, ok := svc.ChannelStats("testchannel")
-	if !ok {
-		t.Fatal("channel stats not found")
-	}
-	if channel.Messages.Total != 5 {
-		t.Errorf("messages = %d, want 5 (message stats should be retained)", channel.Messages.Total)
-	}
-	if channel.Listeners.Total != 0 {
-		t.Errorf("listener total = %d, want 0 after migration", channel.Listeners.Total)
-	}
-	if len(channel.ListenerUsage) != 0 {
-		t.Errorf("listener usage = %#v, want empty after migration", channel.ListenerUsage)
-	}
-	if channel.Users["alice"].ListenerActivations != 0 {
-		t.Errorf("user listener activations = %d, want 0 after migration", channel.Users["alice"].ListenerActivations)
-	}
-	if channel.Users["alice"].Messages != 5 {
-		t.Errorf("user messages = %d, want 5 after migration", channel.Users["alice"].Messages)
-	}
-
-	// The migrated version is written back so the reset only happens once.
-	raw, err = os.ReadFile(filepath.Join(dir, activityStatsFile))
-	if err != nil {
-		t.Fatalf("read migrated stats: %v", err)
-	}
-	var migrated ActivityData
-	if err := json.Unmarshal(raw, &migrated); err != nil {
-		t.Fatalf("decode migrated stats: %v", err)
-	}
-	if migrated.Version != activitySchemaVersion {
-		t.Errorf("version = %d, want %d", migrated.Version, activitySchemaVersion)
 	}
 }
 

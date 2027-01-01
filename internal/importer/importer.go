@@ -203,6 +203,21 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 		return summary, err
 	}
 
+	if err := runFile(filepath.Join("streams", "stats.json"), "streams_json", func() (FileSummary, error) {
+		return importStreamsFile(ctx, db, opts.DataDir, opts)
+	}); err != nil {
+		_ = db.Close()
+		return summary, err
+	}
+
+	activityFiles, err := importActivity(ctx, db, opts.DataDir, opts)
+	if err != nil {
+		summary.Files = append(summary.Files, activityFiles...)
+		_ = db.Close()
+		return summary, err
+	}
+	summary.Files = append(summary.Files, activityFiles...)
+
 	completedAt := time.Now().Unix()
 	runFiles := make([]storage.ImportFileRecord, 0, len(summary.Files))
 	for _, f := range summary.Files {

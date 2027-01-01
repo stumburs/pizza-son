@@ -1,13 +1,10 @@
 package services
 
 import (
-	"encoding/json"
+	"context"
 	"log"
-	"maps"
-	"os"
-	"path/filepath"
 	"pizza-son/internal/models"
-	"pizza-son/internal/store"
+	"pizza-son/internal/storage"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +18,7 @@ const (
 	activityDayFormat  = "2006-01-02"
 	activityHourFormat = "2006-01-02 15:00"
 
-	// Bump this when the meaning of persisted stats changes. Version 1 fixed
-	// listener stats that used to count every listener invocation.
+	// Bump this when the meaning of persisted activity changes.
 	activitySchemaVersion = 1
 )
 
@@ -72,14 +68,6 @@ func (m *ActivityMetric) add(ts time.Time) {
 	m.Hourly[ts.Format(activityHourFormat)]++
 }
 
-func (m ActivityMetric) clone() ActivityMetric {
-	return ActivityMetric{
-		Total:  m.Total,
-		Daily:  maps.Clone(m.Daily),
-		Hourly: maps.Clone(m.Hourly),
-	}
-}
-
 type ActivityUser struct {
 	Messages            int       `json:"messages"`
 	Commands            int       `json:"commands"`
@@ -96,55 +84,6 @@ type ChannelActivity struct {
 	CommandUsage  map[string]int           `json:"command_usage"`
 	ListenerUsage map[string]int           `json:"listener_usage"`
 	Users         map[string]*ActivityUser `json:"users"`
-}
-
-func (c *ChannelActivity) ensureMaps() {
-	c.Messages.ensureMaps()
-	c.Commands.ensureMaps()
-	c.Listeners.ensureMaps()
-	if c.CommandUsage == nil {
-		c.CommandUsage = make(map[string]int)
-	}
-	if c.ListenerUsage == nil {
-		c.ListenerUsage = make(map[string]int)
-	}
-	if c.Users == nil {
-		c.Users = make(map[string]*ActivityUser)
-	}
-	for name, user := range c.Users {
-		if user == nil {
-			delete(c.Users, name)
-		}
-	}
-}
-
-func (c *ChannelActivity) user(name string) *ActivityUser {
-	user, ok := c.Users[name]
-	if !ok || user == nil {
-		user = &ActivityUser{}
-		c.Users[name] = user
-	}
-	return user
-}
-
-func (c *ChannelActivity) clone() ChannelActivity {
-	users := make(map[string]*ActivityUser, len(c.Users))
-	for name, user := range c.Users {
-		if user == nil {
-			continue
-		}
-		u := *user
-		users[name] = &u
-	}
-	return ChannelActivity{
-		Platform:      c.Platform,
-		Messages:      c.Messages.clone(),
-		Commands:      c.Commands.clone(),
-		Listeners:     c.Listeners.clone(),
-		CommandUsage:  maps.Clone(c.CommandUsage),
-		ListenerUsage: maps.Clone(c.ListenerUsage),
-		Users:         users,
-	}
 }
 
 type ActivityData struct {
@@ -187,121 +126,35 @@ type UserActivityStats struct {
 	Channels            map[string]*ActivityUser `json:"channels"`
 }
 
+type ActivityRepository interface {
+	InsertActivityEvent(ctx context.Context, input storage.ActivityEventInput) error
+	ListActivityChannels(ctx context.Context) ([]storage.ActivityChannelRef, error)
+	LoadActivityChannelData(ctx context.Context, channel string) (storage.ActivityChannelSnapshot, bool, error)
+}
+
 // ActivityService records every chat message, command invocation and listener
-// activation. Events are appended to a daily JSONL file, while aggregate
-// counters are kept in memory and periodically flushed to stats.json.
+// activation as raw events in SQLite and computes aggregates with queries.
 type ActivityService struct {
-	mu        sync.RWMutex
-	store     *store.Store[ActivityData]
-	data      *ActivityData
-	eventsDir string
+	repo      ActivityRepository
 	now       func() time.Time
-
-	file    *os.File
-	encoder *json.Encoder
-	fileDay string
-
-	stopCh    chan struct{}
-	doneCh    chan struct{}
 	closeOnce sync.Once
 }
 
 var ActivityServiceInstance *ActivityService
 
-func NewActivityService() {
-	svc := newActivityService(activityDir, 30*time.Second)
-	ActivityServiceInstance = svc
+func NewActivityService(repos ...ActivityRepository) {
+	var repo ActivityRepository
+	if len(repos) > 0 {
+		repo = repos[0]
+	}
+	ActivityServiceInstance = newActivityService(repo)
 	log.Println("[Activity] Service initialized")
 }
 
-func newActivityService(dir string, flushInterval time.Duration) *ActivityService {
-	s := store.New(filepath.Join(dir, activityStatsFile), &ActivityData{
-		Channels: make(map[string]*ChannelActivity),
-	})
-	svc := &ActivityService{
-		store:     s,
-		data:      s.Data(),
-		eventsDir: filepath.Join(dir, activityEventsDir),
-		now:       time.Now,
-		stopCh:    make(chan struct{}),
-		doneCh:    make(chan struct{}),
-	}
-	if err := s.EnsureDir(); err != nil {
-		log.Println("[Activity] Failed to create data directory:", err)
-	}
-	if err := os.MkdirAll(svc.eventsDir, 0755); err != nil {
-		log.Println("[Activity] Failed to create events directory:", err)
-	}
-	svc.load()
-	if flushInterval > 0 {
-		go svc.flushLoop(flushInterval)
-	} else {
-		close(svc.doneCh)
-	}
-	return svc
-}
-
-func (s *ActivityService) load() {
-	ok, err := s.store.LoadIfExists()
-	if err != nil {
-		log.Println("[Activity] Failed to load stats:", err)
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.data.Channels == nil {
-		s.data.Channels = make(map[string]*ChannelActivity)
-	}
-
-	// Version 0 counted every listener invocation, including listeners that
-	// did not handle the message. Drop those stats once. A missing file also
-	// starts at version 0, so only migrate when a file was actually loaded.
-	migrated := ok && s.data.Version < activitySchemaVersion
-	for name, ch := range s.data.Channels {
-		if ch == nil {
-			delete(s.data.Channels, name)
-			continue
-		}
-		if migrated {
-			ch.Listeners = ActivityMetric{}
-			ch.ListenerUsage = make(map[string]int)
-			for _, user := range ch.Users {
-				if user != nil {
-					user.ListenerActivations = 0
-				}
-			}
-		}
-		ch.ensureMaps()
-	}
-	s.data.Version = activitySchemaVersion
-	if migrated {
-		log.Println("[Activity] Reset listener stats from the previous schema version")
-		s.saveLocked()
-	}
-	if ok {
-		log.Printf("[Activity] Loaded stats for %d channels", len(s.data.Channels))
-	}
-}
-
-func (s *ActivityService) flushLoop(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer close(s.doneCh)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			s.mu.Lock()
-			s.saveLocked()
-			s.mu.Unlock()
-		case <-s.stopCh:
-			return
-		}
-	}
-}
-
-func (s *ActivityService) saveLocked() {
-	if err := s.store.Save(); err != nil {
-		log.Println("[Activity] Failed to save stats:", err)
+func newActivityService(repo ActivityRepository) *ActivityService {
+	return &ActivityService{
+		repo: repo,
+		now:  time.Now,
 	}
 }
 
@@ -345,88 +198,60 @@ func (s *ActivityService) eventFromMessage(msg models.Message, kind ActivityKind
 }
 
 func (s *ActivityService) record(ev ActivityEvent) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.writeEventLocked(ev)
-
-	channelKey := strings.ToLower(ev.Channel)
-	ch, ok := s.data.Channels[channelKey]
-	if !ok || ch == nil {
-		ch = &ChannelActivity{
-			Platform:      ev.Platform,
-			CommandUsage:  make(map[string]int),
-			ListenerUsage: make(map[string]int),
-			Users:         make(map[string]*ActivityUser),
-		}
-		s.data.Channels[channelKey] = ch
-	}
-	if ch.Platform == "" {
-		ch.Platform = ev.Platform
-	}
-	ch.ensureMaps()
-
-	switch ev.Kind {
-	case ActivityMessage:
-		ch.Messages.add(ev.Timestamp)
-	case ActivityCommand:
-		ch.Commands.add(ev.Timestamp)
-		if ev.Target != "" {
-			ch.CommandUsage[strings.ToLower(ev.Target)]++
-		}
-	case ActivityListener:
-		ch.Listeners.add(ev.Timestamp)
-		if ev.Target != "" {
-			ch.ListenerUsage[strings.ToLower(ev.Target)]++
-		}
-	}
-
-	username := strings.ToLower(ev.Username)
-	if username == "" {
+	if s == nil || s.repo == nil {
 		return
 	}
-	user := ch.user(username)
-	if user.FirstSeen.IsZero() || ev.Timestamp.Before(user.FirstSeen) {
-		user.FirstSeen = ev.Timestamp
+	input := storage.ActivityEventInput{
+		Platform:    string(ev.Platform),
+		Channel:     ev.Channel,
+		Kind:        string(ev.Kind),
+		TimestampNs: ev.Timestamp.UnixNano(),
+		UserID:      ev.UserID,
+		Username:    ev.Username,
+		Target:      ev.Target,
+		IsCommand:   ev.IsCommand,
 	}
-	if ev.Timestamp.After(user.LastSeen) {
-		user.LastSeen = ev.Timestamp
-	}
-	switch ev.Kind {
-	case ActivityMessage:
-		user.Messages++
-	case ActivityCommand:
-		user.Commands++
-	case ActivityListener:
-		user.ListenerActivations++
+	if err := s.repo.InsertActivityEvent(context.Background(), input); err != nil {
+		log.Println("[Activity] Failed to write event:", err)
 	}
 }
 
-func (s *ActivityService) writeEventLocked(ev ActivityEvent) {
-	day := ev.Timestamp.Format(activityDayFormat)
-	if s.encoder == nil || s.fileDay != day {
-		if s.file != nil {
-			if err := s.file.Close(); err != nil {
-				log.Println("[Activity] Failed to close event log:", err)
-			}
-			s.file = nil
-			s.encoder = nil
-		}
-
-		path := filepath.Join(s.eventsDir, "events-"+day+".jsonl")
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-		if err != nil {
-			log.Printf("[Activity] Failed to open event log for %s: %v", day, err)
-			return
-		}
-		s.file = f
-		s.encoder = json.NewEncoder(f)
-		s.fileDay = day
+func channelActivityFromSnapshot(snapshot storage.ActivityChannelSnapshot) ChannelActivity {
+	channel := ChannelActivity{
+		Platform:      models.Platform(snapshot.Platform),
+		Messages:      metricFromSnapshot(snapshot, "message"),
+		Commands:      metricFromSnapshot(snapshot, "command"),
+		Listeners:     metricFromSnapshot(snapshot, "listener"),
+		CommandUsage:  copyCountMap(snapshot.Usage["command"]),
+		ListenerUsage: copyCountMap(snapshot.Usage["listener"]),
+		Users:         make(map[string]*ActivityUser, len(snapshot.Users)),
 	}
-
-	if err := s.encoder.Encode(ev); err != nil {
-		log.Println("[Activity] Failed to write event:", err)
+	for username, user := range snapshot.Users {
+		channel.Users[username] = &ActivityUser{
+			Messages:            user.Messages,
+			Commands:            user.Commands,
+			ListenerActivations: user.ListenerActivations,
+			FirstSeen:           timeFromNsPtr(user.FirstSeenNs),
+			LastSeen:            timeFromNsPtr(user.LastSeenNs),
+		}
 	}
+	return channel
+}
+
+func metricFromSnapshot(snapshot storage.ActivityChannelSnapshot, kind string) ActivityMetric {
+	return ActivityMetric{
+		Total:  snapshot.Totals[kind],
+		Daily:  copyCountMap(snapshot.Days[kind]),
+		Hourly: copyCountMap(snapshot.Hours[kind]),
+	}
+}
+
+func copyCountMap(src map[string]int) map[string]int {
+	out := make(map[string]int, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // GlobalStats returns totals for every channel. Discord channels are included;
@@ -443,23 +268,30 @@ func (s *ActivityService) GlobalStats() GlobalActivityStats {
 		DailyListeners:  make(map[string]int),
 		HourlyListeners: make(map[string]int),
 	}
-	if s == nil || s.data == nil {
+	if s == nil || s.repo == nil {
 		return stats
 	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
+	channels, err := s.repo.ListActivityChannels(context.Background())
+	if err != nil {
+		log.Println("[Activity] Failed to list channels:", err)
+		return stats
+	}
 	seenUsers := make(map[string]struct{})
-	for name, ch := range s.data.Channels {
-		if ch == nil {
+	for _, ref := range channels {
+		snapshot, ok, err := s.repo.LoadActivityChannelData(context.Background(), ref.Channel)
+		if err != nil {
+			log.Printf("[Activity] Failed to load channel %s: %v", ref.Channel, err)
 			continue
 		}
+		if !ok {
+			continue
+		}
+		ch := channelActivityFromSnapshot(snapshot)
+		name := strings.ToLower(ref.Channel)
 		stats.ChannelCount++
 		stats.TotalMessages += ch.Messages.Total
 		stats.TotalCommands += ch.Commands.Total
 		stats.TotalListenerActivations += ch.Listeners.Total
-
 		stats.Channels[name] = ChannelActivitySummary{
 			Platform:            ch.Platform,
 			Messages:            ch.Messages.Total,
@@ -467,7 +299,6 @@ func (s *ActivityService) GlobalStats() GlobalActivityStats {
 			ListenerActivations: ch.Listeners.Total,
 			Users:               len(ch.Users),
 		}
-
 		addCounts(stats.Commands, ch.CommandUsage)
 		addCounts(stats.Listeners, ch.ListenerUsage)
 		addCounts(stats.DailyMessages, ch.Messages.Daily)
@@ -476,7 +307,6 @@ func (s *ActivityService) GlobalStats() GlobalActivityStats {
 		addCounts(stats.HourlyCommands, ch.Commands.Hourly)
 		addCounts(stats.DailyListeners, ch.Listeners.Daily)
 		addCounts(stats.HourlyListeners, ch.Listeners.Hourly)
-
 		for username := range ch.Users {
 			seenUsers[username] = struct{}{}
 		}
@@ -487,17 +317,18 @@ func (s *ActivityService) GlobalStats() GlobalActivityStats {
 
 // ChannelStats returns a copy of one channel's aggregate data.
 func (s *ActivityService) ChannelStats(channel string) (ChannelActivity, bool) {
-	if s == nil || s.data == nil {
+	if s == nil || s.repo == nil {
 		return ChannelActivity{}, false
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	ch, ok := s.data.Channels[strings.ToLower(channel)]
-	if !ok || ch == nil {
+	snapshot, ok, err := s.repo.LoadActivityChannelData(context.Background(), strings.ToLower(channel))
+	if err != nil {
+		log.Printf("[Activity] Failed to load channel %s: %v", channel, err)
 		return ChannelActivity{}, false
 	}
-	return ch.clone(), true
+	if !ok {
+		return ChannelActivity{}, false
+	}
+	return channelActivityFromSnapshot(snapshot), true
 }
 
 // UserStats returns one user's activity across every channel.
@@ -506,23 +337,32 @@ func (s *ActivityService) UserStats(username string) (UserActivityStats, bool) {
 		Username: strings.ToLower(username),
 		Channels: make(map[string]*ActivityUser),
 	}
-	if s == nil || s.data == nil {
+	if s == nil || s.repo == nil {
 		return stats, false
 	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	for name, ch := range s.data.Channels {
-		if ch == nil {
+	channels, err := s.repo.ListActivityChannels(context.Background())
+	if err != nil {
+		log.Println("[Activity] Failed to list channels:", err)
+		return stats, false
+	}
+	for _, ref := range channels {
+		snapshot, ok, err := s.repo.LoadActivityChannelData(context.Background(), ref.Channel)
+		if err != nil || !ok {
 			continue
 		}
-		user, ok := ch.Users[stats.Username]
-		if !ok || user == nil {
+		user, ok := snapshot.Users[stats.Username]
+		if !ok {
 			continue
 		}
-		copied := *user
-		stats.Channels[name] = &copied
+		copied := &ActivityUser{
+			Messages:            user.Messages,
+			Commands:            user.Commands,
+			ListenerActivations: user.ListenerActivations,
+			FirstSeen:           timeFromNsPtr(user.FirstSeenNs),
+			LastSeen:            timeFromNsPtr(user.LastSeenNs),
+		}
+		name := strings.ToLower(ref.Channel)
+		stats.Channels[name] = copied
 		stats.Messages += copied.Messages
 		stats.Commands += copied.Commands
 		stats.ListenerActivations += copied.ListenerActivations
@@ -536,27 +376,11 @@ func addCounts(dst, src map[string]int) {
 	}
 }
 
-// Close flushes the final aggregate state and closes the current event log.
+// Close is retained for the shutdown path; SQLite writes are committed when
+// events are recorded.
 func (s *ActivityService) Close() {
 	if s == nil {
 		return
 	}
-	s.closeOnce.Do(func() {
-		if s.stopCh != nil {
-			close(s.stopCh)
-			<-s.doneCh
-		}
-
-		s.mu.Lock()
-		defer s.mu.Unlock()
-
-		if s.file != nil {
-			if err := s.file.Close(); err != nil {
-				log.Println("[Activity] Failed to close event log:", err)
-			}
-			s.file = nil
-			s.encoder = nil
-		}
-		s.saveLocked()
-	})
+	s.closeOnce.Do(func() {})
 }

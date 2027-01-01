@@ -2,10 +2,12 @@ package bot_test
 
 import (
 	"os"
+	"path/filepath"
 	"pizza-son/internal/bot"
 	"pizza-son/internal/config"
 	"pizza-son/internal/models"
 	"pizza-son/internal/services"
+	"pizza-son/internal/storage"
 	"testing"
 	"time"
 )
@@ -24,14 +26,19 @@ func TestDispatchLogsMessagesCommandsAndListeners(t *testing.T) {
 	config.Load("config.toml")
 
 	oldActivity := services.ActivityServiceInstance
-	services.NewActivityService()
+	db, err := storage.Open(filepath.Join(t.TempDir(), "pizza-son.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	services.NewActivityService(db)
 	t.Cleanup(func() {
 		services.ActivityServiceInstance.Close()
 		services.ActivityServiceInstance = oldActivity
+		_ = db.Close()
 	})
 
 	oldSettings := services.ChannelSettingsInstance
-	services.NewChannelSettingsService()
+	services.NewChannelSettingsService(db)
 	t.Cleanup(func() { services.ChannelSettingsInstance = oldSettings })
 
 	registry := bot.NewRegistry("!")
@@ -153,14 +160,19 @@ func TestDispatchUsesDynamicCooldown(t *testing.T) {
 	config.Load("config.toml")
 
 	oldActivity := services.ActivityServiceInstance
-	services.NewActivityService()
+	db, err := storage.Open(filepath.Join(t.TempDir(), "pizza-son.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	services.NewActivityService(db)
 	t.Cleanup(func() {
 		services.ActivityServiceInstance.Close()
 		services.ActivityServiceInstance = oldActivity
+		_ = db.Close()
 	})
 
 	oldSettings := services.ChannelSettingsInstance
-	services.NewChannelSettingsService()
+	services.NewChannelSettingsService(db)
 	t.Cleanup(func() { services.ChannelSettingsInstance = oldSettings })
 
 	registry := bot.NewRegistry("!")

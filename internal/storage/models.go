@@ -24,6 +24,13 @@ type ActivityBaselineChannelHour struct {
 	Count      int64
 }
 
+type ActivityBaselineChannelTotal struct {
+	Platform    string
+	Channel     string
+	Kind        string
+	Activations int64
+}
+
 type ActivityBaselineUsage struct {
 	Platform string
 	Channel  string

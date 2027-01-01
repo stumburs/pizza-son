@@ -1,19 +1,18 @@
 package services
 
 import (
+	"context"
 	"log"
-	"path/filepath"
 	"pizza-son/internal/config"
-	"pizza-son/internal/store"
+	"pizza-son/internal/storage"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	streamStatsDir          = "data/streams"
-	streamStatsFile         = "stats.json"
 	streamStatsPollInterval = time.Minute
+	streamPlatform          = "twitch"
 )
 
 // StreamSession is a stream that is currently being observed. LastSeen keeps
@@ -38,77 +37,41 @@ type StreamRecord struct {
 	Seconds   int64     `json:"seconds"`
 }
 
-type StreamStatsData struct {
-	Channels map[string]*StreamChannelStats `json:"channels"`
-	Active   map[string]*StreamSession      `json:"active"`
-	Streams  []StreamRecord                 `json:"streams"`
-}
-
 // StreamStatsSnapshot is the read-only view used by the public site.
 type StreamStatsSnapshot struct {
 	TotalSeconds   int64            `json:"total_seconds"`
 	ChannelSeconds map[string]int64 `json:"channel_seconds"`
 }
 
+type StreamStatsRepository interface {
+	LoadStreamActive(ctx context.Context) ([]storage.StreamActiveState, error)
+	SaveStreamTrack(ctx context.Context, active []storage.StreamActiveState, finished []storage.StreamRecordState) error
+	ListStreams(ctx context.Context) ([]storage.StreamRecordState, error)
+	ListStreamCompletedTotals(ctx context.Context) ([]storage.StreamTotal, error)
+}
+
 // StreamStatsService records how long configured channels have been live. It
 // polls Twitch once a minute, closes a session when a channel goes offline,
-// records the completed stream and persists totals and history between restarts.
+// records the completed stream and persists totals and history in SQLite.
 type StreamStatsService struct {
-	mu    sync.RWMutex
-	store *store.Store[StreamStatsData]
-	data  *StreamStatsData
+	mu   sync.RWMutex
+	repo StreamStatsRepository
 }
 
 var StreamStatsInstance *StreamStatsService
 
-func NewStreamStatsService() {
-	StreamStatsInstance = newStreamStatsService(streamStatsDir)
+func NewStreamStatsService(repos ...StreamStatsRepository) {
+	var repo StreamStatsRepository
+	if len(repos) > 0 {
+		repo = repos[0]
+	}
+	StreamStatsInstance = newStreamStatsService(repo)
 	go StreamStatsInstance.run()
 	log.Println("[Streams] Service initialized")
 }
 
-func newStreamStatsService(dir string) *StreamStatsService {
-	st := store.New(filepath.Join(dir, streamStatsFile), &StreamStatsData{
-		Channels: make(map[string]*StreamChannelStats),
-		Active:   make(map[string]*StreamSession),
-		Streams:  []StreamRecord{},
-	})
-	s := &StreamStatsService{store: st, data: st.Data()}
-
-	if err := st.EnsureDir(); err != nil {
-		log.Println("[Streams] Failed to create data directory:", err)
-	}
-	ok, err := st.LoadIfExists()
-	if err != nil {
-		log.Println("[Streams] Failed to load stats:", err)
-	}
-	s.normalize()
-	if ok {
-		log.Printf("[Streams] Loaded stream totals for %d channels and %d streams", len(s.data.Channels), len(s.data.Streams))
-	}
-	return s
-}
-
-func (s *StreamStatsService) normalize() {
-	if s.data.Channels == nil {
-		s.data.Channels = make(map[string]*StreamChannelStats)
-	}
-	if s.data.Active == nil {
-		s.data.Active = make(map[string]*StreamSession)
-	}
-	if s.data.Streams == nil {
-		s.data.Streams = []StreamRecord{}
-	}
-	for name, stats := range s.data.Channels {
-		if stats == nil || name == "" {
-			delete(s.data.Channels, name)
-		}
-	}
-	for name, session := range s.data.Active {
-		if session == nil || name == "" || session.StartedAt.IsZero() {
-			delete(s.data.Active, name)
-		}
-	}
+func newStreamStatsService(repo StreamStatsRepository) *StreamStatsService {
+	return &StreamStatsService{repo: repo}
 }
 
 func (s *StreamStatsService) run() {
@@ -128,9 +91,6 @@ func (s *StreamStatsService) poll() {
 	channels := cfg.Bot.Channels
 	live, err := TwitchServiceInstance.GetLiveStreams(channels)
 	if err != nil {
-		// An API failure is not proof that every stream ended. Leaving the
-		// active sessions alone prevents one bad poll from closing them and
-		// losing stream time.
 		log.Printf("[Streams] Skipping update, Twitch lookup failed: %v", err)
 		return
 	}
@@ -141,17 +101,58 @@ func (s *StreamStatsService) poll() {
 // that was polled, so sessions for removed channels can be closed instead of
 // staying active forever.
 func (s *StreamStatsService) Track(live map[string]StreamInfo, channels []string, now time.Time) {
+	if s == nil || s.repo == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.trackLocked(live, channels, now)
-
-	if err := s.store.Save(); err != nil {
-		log.Println("[Streams] Failed to save stats:", err)
+	activeRows, err := s.repo.LoadStreamActive(context.Background())
+	if err != nil {
+		log.Println("[Streams] Failed to load active sessions:", err)
+		return
 	}
-}
+	type activeSession struct {
+		platform string
+		session  StreamSession
+	}
+	active := make(map[string]*activeSession, len(activeRows))
+	for _, row := range activeRows {
+		if row.Channel == "" || row.StartedAtNs == 0 {
+			continue
+		}
+		active[row.Channel] = &activeSession{
+			platform: row.Platform,
+			session: StreamSession{
+				StartedAt: time.Unix(0, row.StartedAtNs).UTC(),
+				LastSeen:  time.Unix(0, row.LastSeenNs).UTC(),
+			},
+		}
+	}
 
-func (s *StreamStatsService) trackLocked(live map[string]StreamInfo, channels []string, now time.Time) {
+	var finished []storage.StreamRecordState
+	finish := func(name string, a *activeSession) {
+		delete(active, name)
+		if a == nil || a.session.LastSeen.IsZero() || a.session.LastSeen.Before(a.session.StartedAt) {
+			return
+		}
+		seconds := int64(a.session.LastSeen.Sub(a.session.StartedAt).Seconds())
+		if seconds <= 0 {
+			return
+		}
+		platform := a.platform
+		if platform == "" {
+			platform = streamPlatform
+		}
+		finished = append(finished, storage.StreamRecordState{
+			Platform:    platform,
+			Channel:     name,
+			StartedAtNs: a.session.StartedAt.UnixNano(),
+			EndedAtNs:   a.session.LastSeen.UnixNano(),
+			Seconds:     seconds,
+		})
+	}
+
 	polled := make(map[string]struct{}, len(channels)+len(live))
 	liveByName := make(map[string]StreamInfo, len(live))
 	for _, name := range channels {
@@ -169,19 +170,19 @@ func (s *StreamStatsService) trackLocked(live map[string]StreamInfo, channels []
 		liveByName[name] = info
 	}
 
-	for name, session := range s.data.Active {
+	for name, a := range active {
 		if _, ok := polled[name]; !ok {
-			s.finishLocked(name, session)
+			finish(name, a)
 		}
 	}
 
 	for name := range polled {
 		info, isLive := liveByName[name]
-		session := s.data.Active[name]
+		a := active[name]
 
 		if !isLive {
-			if session != nil {
-				s.finishLocked(name, session)
+			if a != nil {
+				finish(name, a)
 			}
 			continue
 		}
@@ -191,54 +192,62 @@ func (s *StreamStatsService) trackLocked(live map[string]StreamInfo, channels []
 			started = now
 		}
 
-		if session == nil {
-			s.data.Active[name] = &StreamSession{StartedAt: started, LastSeen: now}
+		if a == nil {
+			active[name] = &activeSession{
+				platform: streamPlatform,
+				session:  StreamSession{StartedAt: started, LastSeen: now},
+			}
 			continue
 		}
-		if !session.StartedAt.Equal(started) {
-			s.finishLocked(name, session)
-			s.data.Active[name] = &StreamSession{StartedAt: started, LastSeen: now}
+		if !a.session.StartedAt.Equal(started) {
+			finish(name, a)
+			active[name] = &activeSession{
+				platform: streamPlatform,
+				session:  StreamSession{StartedAt: started, LastSeen: now},
+			}
 			continue
 		}
-		session.LastSeen = now
-	}
-}
-
-func (s *StreamStatsService) finishLocked(name string, session *StreamSession) {
-	delete(s.data.Active, name)
-	if session == nil || session.LastSeen.IsZero() || session.LastSeen.Before(session.StartedAt) {
-		return
+		a.session.LastSeen = now
 	}
 
-	seconds := int64(session.LastSeen.Sub(session.StartedAt).Seconds())
-
-	stats := s.data.Channels[name]
-	if stats == nil {
-		stats = &StreamChannelStats{}
-		s.data.Channels[name] = stats
-	}
-	stats.Seconds += seconds
-
-	// Ignore zero-length sessions so the history only contains streams that
-	// actually contributed time.
-	if seconds > 0 {
-		s.data.Streams = append(s.data.Streams, StreamRecord{
-			Channel:   name,
-			StartedAt: session.StartedAt,
-			EndedAt:   session.LastSeen,
-			Seconds:   seconds,
+	activeOut := make([]storage.StreamActiveState, 0, len(active))
+	for name, a := range active {
+		platform := a.platform
+		if platform == "" {
+			platform = streamPlatform
+		}
+		activeOut = append(activeOut, storage.StreamActiveState{
+			Platform:    platform,
+			Channel:     name,
+			StartedAtNs: a.session.StartedAt.UnixNano(),
+			LastSeenNs:  a.session.LastSeen.UnixNano(),
 		})
+	}
+	if err := s.repo.SaveStreamTrack(context.Background(), activeOut, finished); err != nil {
+		log.Println("[Streams] Failed to save stats:", err)
 	}
 }
 
 // History returns a copy of every completed stream. It is intended for
 // future reporting such as monthly averages, graphs, and longest streams.
 func (s *StreamStatsService) History() []StreamRecord {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	history := make([]StreamRecord, len(s.data.Streams))
-	copy(history, s.data.Streams)
+	if s == nil || s.repo == nil {
+		return []StreamRecord{}
+	}
+	rows, err := s.repo.ListStreams(context.Background())
+	if err != nil {
+		log.Println("[Streams] Failed to load history:", err)
+		return []StreamRecord{}
+	}
+	history := make([]StreamRecord, 0, len(rows))
+	for _, row := range rows {
+		history = append(history, StreamRecord{
+			Channel:   row.Channel,
+			StartedAt: time.Unix(0, row.StartedAtNs).UTC(),
+			EndedAt:   time.Unix(0, row.EndedAtNs).UTC(),
+			Seconds:   row.Seconds,
+		})
+	}
 	return history
 }
 
@@ -246,28 +255,36 @@ func (s *StreamStatsService) History() []StreamRecord {
 // session. Active sessions use LastSeen instead of the current time so a
 // tracker outage cannot balloon the total.
 func (s *StreamStatsService) Snapshot() StreamStatsSnapshot {
+	snapshot := StreamStatsSnapshot{ChannelSeconds: map[string]int64{}}
+	if s == nil || s.repo == nil {
+		return snapshot
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	snapshot := StreamStatsSnapshot{
-		ChannelSeconds: make(map[string]int64, len(s.data.Channels)+len(s.data.Active)),
+	totals, err := s.repo.ListStreamCompletedTotals(context.Background())
+	if err != nil {
+		log.Println("[Streams] Failed to load totals:", err)
+		return snapshot
 	}
-	for name, stats := range s.data.Channels {
-		if stats == nil || stats.Seconds <= 0 {
+	for _, total := range totals {
+		if total.Seconds <= 0 {
 			continue
 		}
-		snapshot.ChannelSeconds[name] += stats.Seconds
-		snapshot.TotalSeconds += stats.Seconds
+		snapshot.ChannelSeconds[total.Channel] += total.Seconds
+		snapshot.TotalSeconds += total.Seconds
 	}
-	for name, session := range s.data.Active {
-		if session == nil || session.LastSeen.IsZero() {
-			continue
-		}
-		seconds := int64(session.LastSeen.Sub(session.StartedAt).Seconds())
+	activeRows, err := s.repo.LoadStreamActive(context.Background())
+	if err != nil {
+		log.Println("[Streams] Failed to load active sessions:", err)
+		return snapshot
+	}
+	for _, row := range activeRows {
+		seconds := int64(time.Unix(0, row.LastSeenNs).Sub(time.Unix(0, row.StartedAtNs)).Seconds())
 		if seconds <= 0 {
 			continue
 		}
-		snapshot.ChannelSeconds[name] += seconds
+		snapshot.ChannelSeconds[row.Channel] += seconds
 		snapshot.TotalSeconds += seconds
 	}
 	return snapshot
