@@ -8,6 +8,7 @@ import (
 	"pizza-son/internal/models"
 	"pizza-son/internal/services"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,14 +37,23 @@ var trollRules = []TrollRule{
 	},
 }
 
-var trollRulesEnabled = make(map[string]bool) // channel -> enabled/disabled
+var (
+	trollRulesEnabled   = make(map[string]bool) // channel -> enabled/disabled
+	trollRulesEnabledMu sync.RWMutex
+)
 
 func isTrollEnabled(channel string) bool {
-	enabled, exists := trollRulesEnabled[channel]
-	if !exists {
-		return false // disabled by default
-	}
-	return enabled
+	trollRulesEnabledMu.RLock()
+	defer trollRulesEnabledMu.RUnlock()
+	return trollRulesEnabled[channel] // disabled by default
+}
+
+func toggleTrollEnabled(channel string) bool {
+	trollRulesEnabledMu.Lock()
+	defer trollRulesEnabledMu.Unlock()
+	next := !trollRulesEnabled[channel]
+	trollRulesEnabled[channel] = next
+	return next
 }
 
 const (
@@ -51,7 +61,9 @@ const (
 
 	bertcheckOnlineCooldown  = 69 * time.Second
 	bertcheckOfflineCooldown = 10 * time.Minute
-	goldenzazabertChance     = 0.00005
+	goldenzazabertChannel    = "sir_lysergium"
+	goldenzazabertName       = "goldenzazabert"
+	goldenzazabertChance     = 1.0 / 20000.0
 
 	// bertmasBertName is the seasonal December-only bert. Unlike
 	// goldenzazabert it is a regular entry in a channel's bert log; it is just
@@ -93,7 +105,7 @@ func init() {
 		Handler: func(ctx bot.CommandContext) bool {
 			available := services.BertServiceInstance.GetBerts(ctx.Message.Channel)
 
-			allowGolden := ctx.Message.Channel == "sir_lysergium" && services.IsChannelLive(ctx.Message.Channel)
+			allowGolden := goldenAllowed(ctx.Message.Channel)
 			baseResponse := pickBertResponse(ctx.Message.User.Name, available, ctx.Message.Channel, allowGolden, time.Now())
 
 			if baseResponse == "" {
@@ -135,9 +147,9 @@ func init() {
 			}
 
 			// lyser
-			if ctx.Message.Channel == "sir_lysergium" {
+			if ctx.Message.Channel == goldenzazabertChannel {
 				// goldenzazabert things
-				if strings.Contains(finalMessage, "goldenzazabert") {
+				if strings.Contains(finalMessage, goldenzazabertName) {
 					ctx.Client.Say(ctx.Message.Channel, fmt.Sprintf("oda %s got a %s oda !!! omg ur so cool BigDog oda", ctx.Message.User.DisplayName, finalMessage))
 				}
 
@@ -320,9 +332,7 @@ func init() {
 			{Input: "!rigbert", Output: "bertcheck rigging enabled/disabled"},
 		},
 		Handler: func(ctx bot.CommandContext) {
-			current := isTrollEnabled(ctx.Message.Channel)
-			trollRulesEnabled[ctx.Message.Channel] = !current
-			if !current {
+			if toggleTrollEnabled(ctx.Message.Channel) {
 				ctx.Client.Reply(ctx.Message.Channel, ctx.Message.ID, "bertcheck rigging has been enabled")
 			} else {
 				ctx.Client.Reply(ctx.Message.Channel, ctx.Message.ID, "bertcheck rigging has been disabled")
@@ -342,7 +352,21 @@ func bertStatsTarget(text, fallback string) string {
 	return strings.ToLower(strings.TrimPrefix(args[1], "@"))
 }
 
+// goldenAllowed reports whether a channel is eligible for the goldenzazabert
+// roll. allowGolden passed to pickBertResponse already includes both the
+// channel and live-state checks.
+func goldenAllowed(channel string) bool {
+	return channel == goldenzazabertChannel && services.IsChannelLive(channel)
+}
+
 func pickBertResponse(user string, availableBerts []string, channel string, allowGolden bool, now time.Time) string {
+	// goldenzazabert - 1/20000 (0.005%) chance in sir_lysergium, but only while
+	// the channel is live. Roll before troll rules so rigged responses do not
+	// reduce the golden chance.
+	if allowGolden && rand.Float64() < goldenzazabertChance {
+		return goldenzazabertName
+	}
+
 	// we do a bit of trolling
 	if isTrollEnabled(channel) {
 		for _, rule := range trollRules {
@@ -352,15 +376,9 @@ func pickBertResponse(user string, availableBerts []string, channel string, allo
 		}
 	}
 
-	// goldenzazabert - 0.005% chance in sir_lysergium, but only while the
-	// channel is live.
-	if allowGolden && channel == "sir_lysergium" && rand.Float64() < goldenzazabertChance {
-		return "goldenzazabert"
-	}
-
 	var filteredBerts []string
 	for _, b := range availableBerts {
-		if b == "goldenzazabert" {
+		if b == goldenzazabertName {
 			continue
 		}
 		// Bertmas is only collectable in December, on any channel. The name is

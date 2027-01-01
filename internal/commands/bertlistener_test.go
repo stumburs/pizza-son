@@ -69,12 +69,12 @@ func TestPickBertResponseCanReturnGoldenWhenAllowed(t *testing.T) {
 	t.Fatal("goldenzazabert was never pulled in 1,000,000 allowed draws")
 }
 
-func TestPickBertResponseGoldenOnlyOnSirLysergium(t *testing.T) {
-	now := time.Now()
-	for i := 0; i < 200000; i++ {
-		if got := pickBertResponse("someone", []string{"beert"}, "other_channel", true, now); got == "goldenzazabert" {
-			t.Fatal("goldenzazabert was pulled on a channel other than sir_lysergium")
-		}
+func TestGoldenAllowedOnlyOnSirLysergium(t *testing.T) {
+	if !goldenAllowed("sir_lysergium") {
+		t.Error("goldenzazabert should be allowed in sir_lysergium while live")
+	}
+	if goldenAllowed("other_channel") {
+		t.Error("goldenzazabert should never be allowed outside sir_lysergium")
 	}
 }
 
