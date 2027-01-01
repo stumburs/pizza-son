@@ -1,11 +1,11 @@
 package services
 
 import (
-	"encoding/json"
+	"context"
 	"log"
 	"math"
 	"math/rand/v2"
-	"os"
+	"pizza-son/internal/storage"
 	"sort"
 	"strings"
 	"sync"
@@ -26,20 +26,27 @@ type ConversationPair struct {
 	Response string `json:"response"`
 }
 
+type ConversationRepository interface {
+	LoadConversationPairs(ctx context.Context, platform, channel string) ([]storage.ConversationPairRow, bool, error)
+	ReplaceConversationPairs(ctx context.Context, platform, channel string, pairs []storage.ConversationPairRow) error
+}
+
 type AdaService struct {
 	mu             sync.Mutex
+	repo           ConversationRepository
 	databases      map[string][]ConversationPair
 	lastBotMessage map[string]string
 }
 
 var AdaServiceInstance *AdaService
 
-func NewAdaService() {
-	if err := os.MkdirAll(adaDataDir, os.ModePerm); err != nil {
-		log.Println("[Ada] Failed to create data directory:", err)
+func NewAdaService(repos ...ConversationRepository) {
+	var repo ConversationRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
-
 	AdaServiceInstance = &AdaService{
+		repo:           repo,
 		databases:      make(map[string][]ConversationPair),
 		lastBotMessage: make(map[string]string),
 	}
@@ -47,56 +54,52 @@ func NewAdaService() {
 	log.Println("[Ada] Now active and learning!")
 }
 
-func adaPath(channel string) string {
-	return adaDataDir + "/" + channel + ".json"
-}
-
 func (s *AdaService) getOrLoadDatabase(channel string) []ConversationPair {
 	if db, ok := s.databases[channel]; ok {
 		return db
 	}
 
-	path := adaPath(channel)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		db := make([]ConversationPair, len(defaultDatabase))
-		copy(db, defaultDatabase)
+	if s.repo != nil {
+		rows, exists, err := s.repo.LoadConversationPairs(context.Background(), storage.PlatformForChannel(channel), channel)
+		if err != nil {
+			log.Printf("[Ada] Failed to load database for %s: %v", channel, err)
+			return defaultDatabase
+		}
+		if !exists {
+			db := make([]ConversationPair, len(defaultDatabase))
+			copy(db, defaultDatabase)
+			s.databases[channel] = db
+			log.Printf("[Ada] New database for channel %s", channel)
+			return db
+		}
+		db := make([]ConversationPair, 0, len(rows))
+		for _, row := range rows {
+			db = append(db, ConversationPair{Input: row.Input, Response: row.Response})
+		}
 		s.databases[channel] = db
-		log.Printf("[Ada] New database for channel %s", channel)
+		log.Printf("[Ada] Loaded %d pairs for channel %s", len(db), channel)
 		return db
 	}
 
-	f, err := os.Open(path)
-	if err != nil {
-		log.Printf("[Ada] Failed to open database for %s: %v", channel, err)
-		return defaultDatabase
-	}
-	defer f.Close()
-
-	var db []ConversationPair
-	if err := json.NewDecoder(f).Decode(&db); err != nil {
-		log.Printf("[Ada] Failed to decode database for %s: %v", channel, err)
-		return defaultDatabase
-	}
-
+	db := make([]ConversationPair, len(defaultDatabase))
+	copy(db, defaultDatabase)
 	s.databases[channel] = db
-	log.Printf("[Ada] Loaded %d pairs for channel %s", len(db), channel)
+	log.Printf("[Ada] New database for channel %s", channel)
 	return db
 }
 
 func (s *AdaService) saveDatabase(channel string) {
 	db, ok := s.databases[channel]
-	if !ok {
+	if !ok || s.repo == nil {
 		return
 	}
-	f, err := os.Create(adaPath(channel))
-	if err != nil {
+	rows := make([]storage.ConversationPairRow, 0, len(db))
+	for _, pair := range db {
+		rows = append(rows, storage.ConversationPairRow{Input: pair.Input, Response: pair.Response})
+	}
+	if err := s.repo.ReplaceConversationPairs(context.Background(), storage.PlatformForChannel(channel), channel, rows); err != nil {
 		log.Printf("[Ada] Failed to save database for %s: %v", channel, err)
-		return
 	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	enc.Encode(db)
 }
 
 func tokenize(text string) []string {
@@ -216,12 +219,7 @@ func (s *AdaService) GetResponse(channel, userInput string) string {
 			Input:    last,
 			Response: userInput,
 		})
-
-		go func(ch string) {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.saveDatabase(ch)
-		}(channel)
+		s.saveDatabase(channel)
 		db = s.databases[channel]
 	}
 

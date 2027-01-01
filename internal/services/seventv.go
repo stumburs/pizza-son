@@ -1,17 +1,16 @@
 package services
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"os"
-	"strings"
+	"pizza-son/internal/storage"
 	"sync"
 )
 
-const sevenTVDir = "data/7tv"
 const sevenTVAPIURL = "https://7tv.io/v3/users/twitch/%s"
 
 type SevenTVEmote struct {
@@ -19,68 +18,51 @@ type SevenTVEmote struct {
 	ID   string `json:"id"`
 }
 
+type SevenTVRepository interface {
+	ListAllEmotes(ctx context.Context) ([]storage.AllEmoteRow, error)
+	ListChannelEmotes(ctx context.Context, platform, channel string) ([]storage.EmoteRow, error)
+	ReplaceChannelEmotes(ctx context.Context, platform, channel string, emotes []storage.EmoteRow) error
+}
+
 type SevenTVService struct {
 	mu     sync.RWMutex
+	repo   SevenTVRepository
 	emotes map[string][]SevenTVEmote // channel -> emote
 }
 
 var SevenTVServiceInstance *SevenTVService
 
-func NewSevenTVService() {
-	if err := os.MkdirAll(sevenTVDir, os.ModePerm); err != nil {
-		log.Fatal("[7TV] Failed to create directory:", err)
+func NewSevenTVService(repos ...SevenTVRepository) {
+	var repo SevenTVRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
 	svc := &SevenTVService{
+		repo:   repo,
 		emotes: make(map[string][]SevenTVEmote),
 	}
-
-	// Load any existing emote files
-	svc.loadAll()
+	if repo != nil {
+		svc.loadAll()
+	}
 	SevenTVServiceInstance = svc
 	log.Println("[7TV] Service initialized")
 }
 
 func (s *SevenTVService) loadAll() {
-	entries, err := os.ReadDir(sevenTVDir)
-	if err != nil {
+	if s.repo == nil {
 		return
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		channel := strings.TrimSuffix(entry.Name(), ".json")
-		emotes, err := s.loadFromFile(channel)
-		if err != nil {
-			log.Printf("[7TV] Failed to load emotes for %s: %v", channel, err)
-			continue
-		}
-		s.emotes[channel] = emotes
-		log.Printf("[7TV] Loaded %d emotes for %s", len(emotes), channel)
-	}
-}
-
-func (s *SevenTVService) loadFromFile(channel string) ([]SevenTVEmote, error) {
-	path := fmt.Sprintf("%s/%s.json", sevenTVDir, channel)
-	data, err := os.ReadFile(path)
+	rows, err := s.repo.ListAllEmotes(context.Background())
 	if err != nil {
-		return nil, err
+		log.Println("[7TV] Failed to load emotes:", err)
+		return
 	}
-
-	var emotes []SevenTVEmote
-	return emotes, json.Unmarshal(data, &emotes)
+	for _, row := range rows {
+		s.emotes[row.Channel] = append(s.emotes[row.Channel], SevenTVEmote{Name: row.Name, ID: row.ID})
+	}
 }
 
-func (s *SevenTVService) saveToFile(channel string, emotes []SevenTVEmote) error {
-	path := fmt.Sprintf("%s/%s.json", sevenTVDir, channel)
-	data, err := json.Marshal(emotes)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0644)
-}
-
-// Fetches emotes from 7TV api and saves them to file
+// Fetches emotes from 7TV api and saves them to the database.
 func (s *SevenTVService) Fetch(channel string) (int, error) {
 	twitchID, err := TwitchServiceInstance.GetUserID(channel)
 	if err != nil {
@@ -125,13 +107,19 @@ func (s *SevenTVService) Fetch(channel string) (int, error) {
 		}
 	}
 
+	if s.repo != nil {
+		rows := make([]storage.EmoteRow, 0, len(emotes))
+		for i, e := range emotes {
+			rows = append(rows, storage.EmoteRow{Position: i, Name: e.Name, ID: e.ID})
+		}
+		if err := s.repo.ReplaceChannelEmotes(context.Background(), storage.PlatformForChannel(channel), channel, rows); err != nil {
+			return 0, fmt.Errorf("failed to save emotes: %w", err)
+		}
+	}
+
 	s.mu.Lock()
 	s.emotes[channel] = emotes
 	s.mu.Unlock()
-
-	if err := s.saveToFile(channel, emotes); err != nil {
-		return 0, fmt.Errorf("failed to save emotes: %w", err)
-	}
 
 	return len(emotes), nil
 }
@@ -140,6 +128,16 @@ func (s *SevenTVService) GetEmotes(channel string) []SevenTVEmote {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.emotes[channel]
+}
+
+func (s *SevenTVService) AllEmotes() map[string][]SevenTVEmote {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string][]SevenTVEmote, len(s.emotes))
+	for channel, emotes := range s.emotes {
+		out[channel] = append([]SevenTVEmote{}, emotes...)
+	}
+	return out
 }
 
 func (s *SevenTVService) HasEmote(channel, emote string) bool {

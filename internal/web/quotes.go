@@ -3,20 +3,12 @@ package web
 import (
 	"encoding/json"
 	"html"
-	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"pizza-son/internal/services"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
-)
-
-const (
-	quotesPublicDir = "data/quotes"
-	emotesPublicDir = "data/7tv"
 )
 
 type QuoteItem struct {
@@ -41,54 +33,40 @@ type QuotesResponse struct {
 
 // GET /api/quotes
 //
-// Quotes and emotes are read from disk on every request. The quote commands
-// append to data/quotes, so the public page picks up new entries as soon as it
-// refreshes without running a generator or redeploying anything.
+// Quotes and emotes come from the SQLite-backed services so the public page
+// picks up new entries as soon as it refreshes.
 func (ws *WebService) handleQuotes(w http.ResponseWriter, r *http.Request) {
-	response := buildQuotesResponse(quotesPublicDir, emotesPublicDir, time.Now())
+	quotes := map[string][]services.Quote{}
+	if services.QuoteServiceInstance != nil {
+		quotes = services.QuoteServiceInstance.AllQuoteChannels()
+	}
+	emotes := map[string][]services.SevenTVEmote{}
+	if services.SevenTVServiceInstance != nil {
+		emotes = services.SevenTVServiceInstance.AllEmotes()
+	}
+	response := buildQuotesResponse(quotes, emotes, time.Now())
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(response)
 }
 
-func buildQuotesResponse(quotesDir, emotesDir string, now time.Time) QuotesResponse {
+func buildQuotesResponse(quotesByChannel map[string][]services.Quote, emotesByChannel map[string][]services.SevenTVEmote, now time.Time) QuotesResponse {
 	response := QuotesResponse{
 		GeneratedAt: now,
 		Channels:    []QuoteChannel{},
 	}
 
-	entries, err := os.ReadDir(quotesDir)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			log.Println("[Quotes] Failed to read quotes directory:", err)
-		}
-		return response
-	}
-
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-
-		channel := strings.ToLower(strings.TrimSuffix(entry.Name(), ".json"))
+	for rawChannel, quotes := range quotesByChannel {
+		channel := strings.ToLower(rawChannel)
 		if channel == "" || services.IsDiscordChannel(channel) {
 			continue
 		}
 
-		raw, err := os.ReadFile(filepath.Join(quotesDir, entry.Name()))
-		if err != nil {
-			log.Printf("[Quotes] Failed to read %s: %v", entry.Name(), err)
-			continue
+		emotes := emotesByChannel[channel]
+		if emotes == nil {
+			emotes = emotesByChannel[rawChannel]
 		}
-
-		var quotes []services.Quote
-		if err := json.Unmarshal(raw, &quotes); err != nil {
-			log.Printf("[Quotes] Failed to parse %s: %v", entry.Name(), err)
-			continue
-		}
-
-		emotes := loadQuoteEmotes(emotesDir, channel)
 		items := make([]QuoteItem, 0, len(quotes))
 		for i, quote := range quotes {
 			items = append(items, QuoteItem{
@@ -116,19 +94,6 @@ func buildQuotesResponse(quotesDir, emotesDir string, now time.Time) QuotesRespo
 	})
 
 	return response
-}
-
-func loadQuoteEmotes(dir, channel string) []services.SevenTVEmote {
-	raw, err := os.ReadFile(filepath.Join(dir, channel+".json"))
-	if err != nil {
-		return nil
-	}
-
-	var emotes []services.SevenTVEmote
-	if err := json.Unmarshal(raw, &emotes); err != nil {
-		return nil
-	}
-	return emotes
 }
 
 // renderQuoteHTML escapes the quote and swaps whole-word 7TV emote names for

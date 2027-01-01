@@ -164,6 +164,45 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 		return summary, err
 	}
 
+	for _, spec := range []struct {
+		subdir   string
+		kind     string
+		importFn func(context.Context, *storage.DB, string, string, Options) (FileSummary, error)
+	}{
+		{"quotes", "quotes_json", importQuoteFile},
+		{"7tv", "7tv_json", importEmoteFile},
+		{"ada", "ada_json", importConversationFile},
+	} {
+		files, err := listLegacyFiles(opts.DataDir, spec.subdir, ".json")
+		if err != nil {
+			_ = db.Close()
+			return summary, fmt.Errorf("list %s files: %w", spec.subdir, err)
+		}
+		for _, relPath := range files {
+			relPath := relPath
+			importFn := spec.importFn
+			if err := runFile(relPath, spec.kind, func() (FileSummary, error) {
+				return importFn(ctx, db, opts.DataDir, relPath, opts)
+			}); err != nil {
+				_ = db.Close()
+				return summary, err
+			}
+		}
+	}
+
+	if err := runFile("channel_settings.json", "channel_settings_json", func() (FileSummary, error) {
+		return importChannelSettingsFile(ctx, db, opts.DataDir, opts)
+	}); err != nil {
+		_ = db.Close()
+		return summary, err
+	}
+	if err := runFile(filepath.Join("notifications", "state.json"), "notifications_json", func() (FileSummary, error) {
+		return importNotificationsFile(ctx, db, opts.DataDir, opts)
+	}); err != nil {
+		_ = db.Close()
+		return summary, err
+	}
+
 	completedAt := time.Now().Unix()
 	runFiles := make([]storage.ImportFileRecord, 0, len(summary.Files))
 	for _, f := range summary.Files {

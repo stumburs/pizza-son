@@ -1,46 +1,32 @@
 package web
 
 import (
-	"os"
-	"path/filepath"
 	"pizza-son/internal/services"
 	"strings"
 	"testing"
 	"time"
 )
 
-func writeTestFile(t *testing.T, dir, name, content string) {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatalf("mkdir %s: %v", dir, err)
+func TestBuildQuotesResponseRendersEmotes(t *testing.T) {
+	quotes := map[string][]services.Quote{
+		"beta": {
+			{Text: "beta one", AddedBy: "someone", CreatedAt: "2026-03-01"},
+			{Text: "beta two", AddedBy: "someone else", CreatedAt: "2026-03-02"},
+		},
+		"alpha": {
+			{Text: "hello wideVIBE <script>alert(1)</script>", AddedBy: "pizza_tm", CreatedAt: "2026-03-01"},
+			{Text: "xwideVIBEx should stay text", AddedBy: "pizza_tm", CreatedAt: "2026-03-03"},
+			{Text: "wideVIBE", AddedBy: "pizza_son", CreatedAt: "2026-03-04"},
+		},
+		"1543683538598232064": {
+			{Text: "should not be public", AddedBy: "discord", CreatedAt: "2026-03-01"},
+		},
 	}
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
-		t.Fatalf("write %s: %v", name, err)
+	emotes := map[string][]services.SevenTVEmote{
+		"alpha": {{Name: "wideVIBE", ID: "01G1GXCR380004YN3NKDRR9QHD"}},
 	}
-}
 
-func TestBuildQuotesResponseReadsFilesAndRendersEmotes(t *testing.T) {
-	root := t.TempDir()
-	quotesDir := filepath.Join(root, "quotes")
-	emotesDir := filepath.Join(root, "7tv")
-
-	writeTestFile(t, quotesDir, "beta.json", `[
-		{"text":"beta one","added_by":"someone","created_at":"2026-03-01"},
-		{"text":"beta two","added_by":"someone else","created_at":"2026-03-02"}
-	]`)
-	writeTestFile(t, quotesDir, "alpha.json", `[
-		{"text":"hello wideVIBE <script>alert(1)</script>","added_by":"pizza_tm","created_at":"2026-03-01"},
-		{"text":"xwideVIBEx should stay text","added_by":"pizza_tm","created_at":"2026-03-03"},
-		{"text":"wideVIBE","added_by":"pizza_son","created_at":"2026-03-04"}
-	]`)
-	writeTestFile(t, emotesDir, "alpha.json", `[
-		{"name":"wideVIBE","id":"01G1GXCR380004YN3NKDRR9QHD"}
-	]`)
-	writeTestFile(t, quotesDir, "1543683538598232064.json", `[
-		{"text":"should not be public","added_by":"discord","created_at":"2026-03-01"}
-	]`)
-
-	response := buildQuotesResponse(quotesDir, emotesDir, time.Now())
+	response := buildQuotesResponse(quotes, emotes, time.Now())
 
 	if response.Total != 5 {
 		t.Fatalf("total = %d, want 5", response.Total)
@@ -83,28 +69,13 @@ func TestBuildQuotesResponseReadsFilesAndRendersEmotes(t *testing.T) {
 	}
 }
 
-func TestBuildQuotesResponseMissingDirectory(t *testing.T) {
-	response := buildQuotesResponse(filepath.Join(t.TempDir(), "nope"), "", time.Now())
+func TestBuildQuotesResponseEmpty(t *testing.T) {
+	response := buildQuotesResponse(nil, nil, time.Now())
 	if response.Total != 0 || len(response.Channels) != 0 {
 		t.Errorf("response = %#v, want empty", response)
 	}
 	if response.Channels == nil {
 		t.Error("channels should be an empty slice, not nil")
-	}
-}
-
-func TestBuildQuotesResponseSkipsBrokenFiles(t *testing.T) {
-	root := t.TempDir()
-	quotesDir := filepath.Join(root, "quotes")
-	writeTestFile(t, quotesDir, "good.json", `[{"text":"ok","added_by":"a","created_at":"2026-03-01"}]`)
-	writeTestFile(t, quotesDir, "broken.json", `[{`)
-
-	response := buildQuotesResponse(quotesDir, "", time.Now())
-	if response.Total != 1 || len(response.Channels) != 1 {
-		t.Fatalf("response = %#v, want one good channel", response)
-	}
-	if response.Channels[0].Name != "good" {
-		t.Errorf("channel = %q, want good", response.Channels[0].Name)
 	}
 }
 

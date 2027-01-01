@@ -2,15 +2,16 @@ package services
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"pizza-son/internal/config"
 	"pizza-son/internal/logging"
-	"pizza-son/internal/store"
+	"pizza-son/internal/storage"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,39 +39,97 @@ type NotificationRecord struct {
 	Info       StreamInfo `json:"info"`
 }
 
-type notificationState struct {
-	Records map[string]NotificationRecord `json:"records"`
+type NotificationRepository interface {
+	LoadNotifications(ctx context.Context) ([]storage.NotificationState, error)
+	ReplaceNotifications(ctx context.Context, rows []storage.NotificationState) error
 }
 
 type NotificationService struct {
 	mu      sync.Mutex
+	repo    NotificationRepository
 	records map[string]NotificationRecord
-	store   *store.Store[notificationState]
 	client  *http.Client
 }
 
 var NotificationServiceInstance *NotificationService
 
-func NewNotificationService() {
-	state := &notificationState{Records: map[string]NotificationRecord{}}
-	st := store.New(filepath.Join(notificationsDir, notificationsFile), state)
-	if err := st.EnsureDir(); err != nil {
-		log.Println("[Notifications] Failed to create state directory:", err)
+func NewNotificationService(repos ...NotificationRepository) {
+	var repo NotificationRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
-	if _, err := st.LoadIfExists(); err != nil {
-		log.Println("[Notifications] Failed to load state:", err)
-	}
-	if state.Records == nil {
-		state.Records = map[string]NotificationRecord{}
+	records := map[string]NotificationRecord{}
+	if repo != nil {
+		rows, err := repo.LoadNotifications(context.Background())
+		if err != nil {
+			log.Println("[Notifications] Failed to load state:", err)
+		}
+		for _, row := range rows {
+			rec := notificationRecordFromState(row)
+			records[notificationKey(rec.Channel, rec.Webhook)] = rec
+		}
 	}
 
 	NotificationServiceInstance = &NotificationService{
-		records: state.Records,
-		store:   st,
+		records: records,
+		repo:    repo,
 		client:  &http.Client{Timeout: notificationHTTPLimit},
 	}
 	go NotificationServiceInstance.run()
 	log.Println("[Notifications] Service initialized")
+}
+
+func notificationRecordFromState(row storage.NotificationState) NotificationRecord {
+	var tags []string
+	if row.InfoChannelTagsJSON != "" && row.InfoChannelTagsJSON != "null" {
+		if err := json.Unmarshal([]byte(row.InfoChannelTagsJSON), &tags); err != nil {
+			log.Printf("[Notifications] Failed to decode channel tags for %s: %v", row.Channel, err)
+			tags = nil
+		}
+	}
+	rec := NotificationRecord{
+		Channel:    row.Channel,
+		Webhook:    row.Webhook,
+		MessageID:  row.MessageID,
+		Message:    row.Message,
+		StartedAt:  timeFromNsPtr(row.StartedAtNs),
+		LastLiveAt: timeFromNsPtr(row.LastLiveAtNs),
+		Info: StreamInfo{
+			GameName:     row.InfoGameName,
+			StreamTitle:  row.InfoStreamTitle,
+			ChannelName:  row.InfoChannelName,
+			ViewerCount:  row.InfoViewerCount,
+			ChannelTags:  tags,
+			ThumbnailURL: row.InfoThumbnailURL,
+			StartedAt:    timeFromNsPtr(row.InfoStartedAtNs),
+		},
+	}
+	return rec
+}
+
+func notificationStateFromRecord(rec NotificationRecord) storage.NotificationState {
+	tagsJSON := "null"
+	if rec.Info.ChannelTags != nil {
+		if raw, err := json.Marshal(rec.Info.ChannelTags); err == nil {
+			tagsJSON = string(raw)
+		}
+	}
+	return storage.NotificationState{
+		Platform:            "twitch",
+		Channel:             rec.Channel,
+		Webhook:             rec.Webhook,
+		MessageID:           rec.MessageID,
+		Message:             rec.Message,
+		StartedAtNs:         nsPtrFromTime(rec.StartedAt),
+		LastLiveAtNs:        nsPtrFromTime(rec.LastLiveAt),
+		InfoGameName:        rec.Info.GameName,
+		InfoStreamTitle:     rec.Info.StreamTitle,
+		InfoChannelName:     rec.Info.ChannelName,
+		InfoViewerCount:     rec.Info.ViewerCount,
+		InfoChannelTagsJSON: tagsJSON,
+		InfoThumbnailURL:    rec.Info.ThumbnailURL,
+		InfoStartedAtNs:     nsPtrFromTime(rec.Info.StartedAt),
+	}
 }
 
 func (s *NotificationService) run() {
@@ -250,10 +309,19 @@ func (s *NotificationService) prune(configured map[string]struct{}) {
 }
 
 func (s *NotificationService) saveLocked() {
-	if s.store == nil {
+	if s.repo == nil {
 		return
 	}
-	if err := s.store.Save(); err != nil {
+	keys := make([]string, 0, len(s.records))
+	for key := range s.records {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	rows := make([]storage.NotificationState, 0, len(keys))
+	for _, key := range keys {
+		rows = append(rows, notificationStateFromRecord(s.records[key]))
+	}
+	if err := s.repo.ReplaceNotifications(context.Background(), rows); err != nil {
 		log.Println("[Notifications] Failed to save state:", err)
 	}
 }

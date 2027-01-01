@@ -1,17 +1,14 @@
 package services
 
 import (
-	"encoding/json"
-	"fmt"
+	"context"
 	"log"
 	"math/rand/v2"
-	"os"
+	"pizza-son/internal/storage"
 	"strings"
 	"sync"
 	"time"
 )
-
-const quotesDir = "data/quotes"
 
 type Quote struct {
 	Text      string `json:"text"`
@@ -19,80 +16,82 @@ type Quote struct {
 	CreatedAt string `json:"created_at"`
 }
 
+type QuoteRepository interface {
+	ListQuotes(ctx context.Context, platform, channel string) ([]storage.QuoteRow, error)
+	ListAllQuotes(ctx context.Context) ([]storage.AllQuoteRow, error)
+	AddQuote(ctx context.Context, platform, channel, text, addedBy, createdAt string) (int, error)
+}
+
 type QuoteService struct {
 	mu     sync.Mutex
+	repo   QuoteRepository
 	quotes map[string][]Quote
 }
 
 var QuoteServiceInstance *QuoteService
 
-func NewQuoteService() {
-	if err := os.MkdirAll(quotesDir, os.ModePerm); err != nil {
-		log.Println("[Quotes] Failed to create quotes directory:", err)
+func NewQuoteService(repos ...QuoteRepository) {
+	var repo QuoteRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
 	QuoteServiceInstance = &QuoteService{
+		repo:   repo,
 		quotes: make(map[string][]Quote),
 	}
-	log.Println("[Quotes] Service initialized")
+	if repo != nil {
+		log.Println("[Quotes] Service initialized (SQLite)")
+	} else {
+		log.Println("[Quotes] Service initialized")
+	}
 }
 
-func quotesPath(channel string) string {
-	return fmt.Sprintf("%s/%s.json", quotesDir, channel)
-}
-
-func (s *QuoteService) getOrLoad(channel string) []Quote {
+func (s *QuoteService) loadQuotes(channel string) []Quote {
+	if s.repo != nil {
+		rows, err := s.repo.ListQuotes(context.Background(), storage.PlatformForChannel(channel), channel)
+		if err != nil {
+			log.Printf("[Quotes] Failed to load quotes for %s: %v", channel, err)
+			return []Quote{}
+		}
+		quotes := make([]Quote, 0, len(rows))
+		for _, row := range rows {
+			quotes = append(quotes, Quote{Text: row.Text, AddedBy: row.AddedBy, CreatedAt: row.CreatedAt})
+		}
+		return quotes
+	}
 	if q, ok := s.quotes[channel]; ok {
 		return q
 	}
-
-	path := quotesPath(channel)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		s.quotes[channel] = []Quote{}
-		return s.quotes[channel]
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		log.Printf("[Quotes] Failed to open quotes for %s: %v", channel, err)
-		return []Quote{}
-	}
-	defer f.Close()
-
-	var quotes []Quote
-	if err := json.NewDecoder(f).Decode(&quotes); err != nil {
-		log.Printf("[Quotes] Failed to decode quotes for %s: %v", channel, err)
-		return []Quote{}
-	}
-
-	s.quotes[channel] = quotes
-	log.Printf("[Quotes] Loaded %d quotes for channel %s", len(quotes), channel)
-	return quotes
-}
-
-func (s *QuoteService) save(channel string) {
-	f, err := os.Create(quotesPath(channel))
-	if err != nil {
-		log.Printf("[Quotes] Failed to save quotes for %s: %v", channel, err)
-		return
-	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	enc.Encode(s.quotes[channel])
+	s.quotes[channel] = []Quote{}
+	return s.quotes[channel]
 }
 
 func (s *QuoteService) Add(channel, text, addedBy string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	quotes := s.getOrLoad(channel)
-	quote := Quote{
+	if s.repo != nil {
+		number, err := s.repo.AddQuote(
+			context.Background(),
+			storage.PlatformForChannel(channel),
+			channel,
+			text,
+			addedBy,
+			time.Now().Format("2006-01-02"),
+		)
+		if err != nil {
+			log.Printf("[Quotes] Failed to save quotes for %s: %v", channel, err)
+			return 0
+		}
+		return number
+	}
+
+	quotes := s.loadQuotes(channel)
+	s.quotes[channel] = append(quotes, Quote{
 		Text:      text,
 		AddedBy:   addedBy,
 		CreatedAt: time.Now().Format("2006-01-02"),
-	}
-	s.quotes[channel] = append(quotes, quote)
-	s.save(channel)
+	})
 	return len(s.quotes[channel])
 }
 
@@ -100,7 +99,7 @@ func (s *QuoteService) Random(channel string) (Quote, int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	quotes := s.getOrLoad(channel)
+	quotes := s.loadQuotes(channel)
 	if len(quotes) == 0 {
 		return Quote{}, 0, false
 	}
@@ -112,7 +111,7 @@ func (s *QuoteService) RandomByUser(channel, username string) (Quote, int, bool)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	quotes := s.getOrLoad(channel)
+	quotes := s.loadQuotes(channel)
 	username = strings.TrimPrefix(username, "@")
 
 	var filtered []Quote
@@ -136,7 +135,7 @@ func (s *QuoteService) Get(channel string, number int) (Quote, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	quotes := s.getOrLoad(channel)
+	quotes := s.loadQuotes(channel)
 	if number < 1 || number > len(quotes) {
 		return Quote{}, false
 	}
@@ -146,5 +145,35 @@ func (s *QuoteService) Get(channel string, number int) (Quote, bool) {
 func (s *QuoteService) Count(channel string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.getOrLoad(channel))
+	return len(s.loadQuotes(channel))
+}
+
+// AllQuoteChannels returns every channel's quotes for the public site.
+func (s *QuoteService) AllQuoteChannels() map[string][]Quote {
+	if s == nil {
+		return map[string][]Quote{}
+	}
+	if s.repo == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		out := make(map[string][]Quote, len(s.quotes))
+		for channel, quotes := range s.quotes {
+			out[channel] = append([]Quote{}, quotes...)
+		}
+		return out
+	}
+	rows, err := s.repo.ListAllQuotes(context.Background())
+	if err != nil {
+		log.Println("[Quotes] Failed to list quotes:", err)
+		return map[string][]Quote{}
+	}
+	out := make(map[string][]Quote)
+	for _, row := range rows {
+		out[row.Channel] = append(out[row.Channel], Quote{
+			Text:      row.Text,
+			AddedBy:   row.AddedBy,
+			CreatedAt: row.CreatedAt,
+		})
+	}
+	return out
 }

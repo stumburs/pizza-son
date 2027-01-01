@@ -1,9 +1,10 @@
 package services
 
 import (
+	"context"
 	"log"
 	"maps"
-	"pizza-son/internal/store"
+	"pizza-son/internal/storage"
 	"slices"
 	"strings"
 	"sync"
@@ -20,38 +21,81 @@ type ChannelSettings struct {
 	ToggleOffSnapshot *ToggleSnapshot `json:"toggle_off_snapshot,omitempty"`
 }
 
+type ChannelSettingsRepository interface {
+	LoadAllChannelSettings(ctx context.Context) ([]storage.ChannelSettingsState, error)
+	ReplaceChannelSettings(ctx context.Context, state storage.ChannelSettingsState) error
+}
+
 type ChannelSettingsService struct {
 	mu       sync.RWMutex
-	store    *store.Store[map[string]*ChannelSettings]
+	repo     ChannelSettingsRepository
 	settings map[string]*ChannelSettings // key - channel name
 }
 
 var ChannelSettingsInstance *ChannelSettingsService
 
-func NewChannelSettingsService() {
-	s := store.New("data/channel_settings.json", &map[string]*ChannelSettings{})
-	svc := &ChannelSettingsService{
-		store:    s,
-		settings: *s.Data(),
+func NewChannelSettingsService(repos ...ChannelSettingsRepository) {
+	var repo ChannelSettingsRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
-	svc.load()
+	svc := &ChannelSettingsService{
+		repo:     repo,
+		settings: make(map[string]*ChannelSettings),
+	}
+	if repo != nil {
+		states, err := repo.LoadAllChannelSettings(context.Background())
+		if err != nil {
+			log.Println("[ChannelSettings] Failed to load:", err)
+		} else {
+			for _, state := range states {
+				cs := &ChannelSettings{
+					DisabledCommands:  copyBoolMap(state.DisabledCommands),
+					DisabledListeners: copyBoolMap(state.DisabledListeners),
+				}
+				if state.HasToggleSnapshot {
+					cs.ToggleOffSnapshot = &ToggleSnapshot{
+						DisabledCommands:  copyBoolMap(state.SnapshotCommands),
+						DisabledListeners: copyBoolMap(state.SnapshotListeners),
+					}
+				}
+				svc.settings[state.Channel] = cs
+			}
+			log.Printf("[ChannelSettings] Loaded settings for %d channels", len(svc.settings))
+		}
+	}
 	ChannelSettingsInstance = svc
 	log.Println("[ChannelSettings] Service initialized")
 }
 
-func (s *ChannelSettingsService) load() {
-	ok, err := s.store.LoadIfExists()
-	if err != nil {
-		log.Println("[ChannelSettings] Failed to load:", err)
-		return
+func copyBoolMap(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		out[k] = v
 	}
-	if ok {
-		log.Printf("[ChannelSettings] Loaded settings for %d channels", len(s.settings))
-	}
+	return out
 }
 
-func (s *ChannelSettingsService) save() {
-	if err := s.store.Save(); err != nil {
+func (s *ChannelSettingsService) save(channel string) {
+	if s.repo == nil {
+		return
+	}
+	cs := s.settings[channel]
+	if cs == nil {
+		return
+	}
+	state := storage.ChannelSettingsState{
+		Platform:          storage.PlatformForChannel(channel),
+		Channel:           channel,
+		DisabledCommands:  copyBoolMap(cs.DisabledCommands),
+		DisabledListeners: copyBoolMap(cs.DisabledListeners),
+	}
+	if snap := cs.ToggleOffSnapshot; snap != nil {
+		state.HasToggleSnapshot = true
+		state.SnapshotCommands = copyBoolMap(snap.DisabledCommands)
+		state.SnapshotListeners = copyBoolMap(snap.DisabledListeners)
+	}
+	if err := s.repo.ReplaceChannelSettings(context.Background(), state); err != nil {
 		log.Println("[ChannelSettings] Failed to save:", err)
 	}
 }
@@ -88,14 +132,14 @@ func (s *ChannelSettingsService) EnableCommand(channel, command string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.getOrCreate(channel).DisabledCommands, strings.ToLower(command))
-	s.save()
+	s.save(channel)
 }
 
 func (s *ChannelSettingsService) DisableCommand(channel, command string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.getOrCreate(channel).DisabledCommands[strings.ToLower(command)] = true
-	s.save()
+	s.save(channel)
 }
 
 func (s *ChannelSettingsService) ListDisabledCommands(channel string) []string {
@@ -123,14 +167,14 @@ func (s *ChannelSettingsService) EnableListener(channel, listener string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.getOrCreate(channel).DisabledListeners, strings.ToLower(listener))
-	s.save()
+	s.save(channel)
 }
 
 func (s *ChannelSettingsService) DisableListener(channel, listener string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.getOrCreate(channel).DisabledListeners[strings.ToLower(listener)] = true
-	s.save()
+	s.save(channel)
 }
 
 func (s *ChannelSettingsService) ListDisabledListeners(channel string) []string {
@@ -160,7 +204,7 @@ func (s *ChannelSettingsService) DisableAll(channel string, commands, listeners 
 	for _, name := range listeners {
 		cs.DisabledListeners[strings.ToLower(name)] = true
 	}
-	s.save()
+	s.save(channel)
 }
 
 // EnableAll restores the state captured by DisableAll, returning true if a
@@ -173,12 +217,12 @@ func (s *ChannelSettingsService) EnableAll(channel string) bool {
 		cs.DisabledCommands = snap.DisabledCommands
 		cs.DisabledListeners = snap.DisabledListeners
 		cs.ToggleOffSnapshot = nil
-		s.save()
+		s.save(channel)
 		return true
 	}
 	clear(cs.DisabledCommands)
 	clear(cs.DisabledListeners)
-	s.save()
+	s.save(channel)
 	return false
 }
 
