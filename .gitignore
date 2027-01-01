@@ -10,3 +10,6 @@ data/
 
 # Build output
 build/
+
+# Clanker
+SQLITE_MIGRATION.MD
