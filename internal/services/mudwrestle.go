@@ -1,8 +1,9 @@
 package services
 
 import (
+	"context"
 	"log"
-	"pizza-son/internal/store"
+	"pizza-son/internal/storage"
 	"sync"
 )
 
@@ -13,34 +14,57 @@ type MudwrestleStats struct {
 	SlicesLost int `json:"slices_lost"`
 }
 
+type MudwrestleRepository interface {
+	LoadMudwrestleStats(ctx context.Context, platform string) (map[string]storage.MudwrestleRow, error)
+	UpsertMudwrestleStats(ctx context.Context, platform, userID string, row storage.MudwrestleRow) error
+}
+
 type MudwrestleService struct {
 	mu    sync.Mutex
-	store *store.Store[map[string]*MudwrestleStats]
+	repo  MudwrestleRepository
 	stats map[string]*MudwrestleStats // key: userID
 }
 
 var MudwrestleServiceInstance *MudwrestleService
 
-func NewMudwrestleService() {
-	s := store.New("data/mudwrestle/mudwrestle.json", &map[string]*MudwrestleStats{})
-	s.EnsureDir()
-	svc := &MudwrestleService{
-		store: s,
-		stats: *s.Data(),
+func NewMudwrestleService(repos ...MudwrestleRepository) {
+	var repo MudwrestleRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
-	svc.load()
+	svc := &MudwrestleService{
+		repo:  repo,
+		stats: make(map[string]*MudwrestleStats),
+	}
+	if repo != nil {
+		rows, err := repo.LoadMudwrestleStats(context.Background(), "twitch")
+		if err != nil {
+			log.Println("[Mudwrestle] Failed to load:", err)
+		} else {
+			for userID, row := range rows {
+				svc.stats[userID] = &MudwrestleStats{
+					Wins: row.Wins, Losses: row.Losses,
+					SlicesWon: row.SlicesWon, SlicesLost: row.SlicesLost,
+				}
+			}
+		}
+	}
 	MudwrestleServiceInstance = svc
 	log.Println("[Mudwrestle] Service initialized")
 }
 
-func (s *MudwrestleService) load() {
-	if _, err := s.store.LoadIfExists(); err != nil {
-		log.Println("[Mudwrestle] Failed to load:", err)
+func (s *MudwrestleService) save(userID string) {
+	if s.repo == nil {
+		return
 	}
-}
-
-func (s *MudwrestleService) save() {
-	if err := s.store.Save(); err != nil {
+	st := s.stats[userID]
+	if st == nil {
+		return
+	}
+	if err := s.repo.UpsertMudwrestleStats(context.Background(), "twitch", userID, storage.MudwrestleRow{
+		Wins: st.Wins, Losses: st.Losses,
+		SlicesWon: st.SlicesWon, SlicesLost: st.SlicesLost,
+	}); err != nil {
 		log.Println("[Mudwrestle] Failed to save:", err)
 	}
 }
@@ -58,7 +82,7 @@ func (s *MudwrestleService) RecordWin(userID string, slices int) {
 	st := s.getOrCreate(userID)
 	st.Wins++
 	st.SlicesWon += slices
-	s.save()
+	s.save(userID)
 }
 
 func (s *MudwrestleService) RecordLoss(userID string, slices int) {
@@ -67,7 +91,7 @@ func (s *MudwrestleService) RecordLoss(userID string, slices int) {
 	st := s.getOrCreate(userID)
 	st.Losses++
 	st.SlicesLost += slices
-	s.save()
+	s.save(userID)
 }
 
 func (s *MudwrestleService) GetStats(userID string) MudwrestleStats {

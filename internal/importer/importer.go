@@ -218,6 +218,86 @@ func Run(ctx context.Context, opts Options) (Summary, error) {
 	}
 	summary.Files = append(summary.Files, activityFiles...)
 
+	logFiles, err := listLegacyFiles(opts.DataDir, "logs", ".jsonl")
+	if err != nil {
+		_ = db.Close()
+		return summary, fmt.Errorf("list log files: %w", err)
+	}
+	for _, relPath := range logFiles {
+		relPath := relPath
+		if err := runFile(relPath, "chat_logs_jsonl", func() (FileSummary, error) {
+			return importLogFile(ctx, db, opts.DataDir, relPath, opts)
+		}); err != nil {
+			_ = db.Close()
+			return summary, err
+		}
+	}
+	if len(logFiles) > 0 {
+		if err := verifyAllChatLogs(ctx, db, opts.DataDir); err != nil {
+			_ = db.Close()
+			return summary, err
+		}
+	}
+
+	for _, spec := range []struct {
+		relPath  string
+		kind     string
+		importFn func(context.Context, *storage.DB, string, Options) (FileSummary, error)
+	}{
+		{filepath.Join("currency", "balances.json"), "currency_json", importCurrencyFile},
+		{filepath.Join("mudwrestle", "mudwrestle.json"), "mudwrestle_json", importMudwrestleFile},
+		{"counters.json", "counters_json", importCountersFile},
+		{"signups.json", "signups_json", importSignupsFile},
+		{"tmknowledge.json", "tmknowledge_json", importTMKnowledgeFile},
+		{"votes.json", "votes_json", importVotesFile},
+	} {
+		spec := spec
+		if err := runFile(spec.relPath, spec.kind, func() (FileSummary, error) {
+			return spec.importFn(ctx, db, opts.DataDir, opts)
+		}); err != nil {
+			_ = db.Close()
+			return summary, err
+		}
+	}
+
+	randomMapFiles, err := listLegacyFiles(opts.DataDir, "randommaps", ".json")
+	if err != nil {
+		_ = db.Close()
+		return summary, fmt.Errorf("list random map files: %w", err)
+	}
+	for _, relPath := range randomMapFiles {
+		relPath := relPath
+		if err := runFile(relPath, "randommaps_json", func() (FileSummary, error) {
+			return importRandomMapFile(ctx, db, opts.DataDir, relPath, opts)
+		}); err != nil {
+			_ = db.Close()
+			return summary, err
+		}
+	}
+
+	markovFiles, err := listLegacyFiles(opts.DataDir, "markov", ".bin")
+	if err != nil {
+		_ = db.Close()
+		return summary, fmt.Errorf("list markov files: %w", err)
+	}
+	for _, relPath := range markovFiles {
+		relPath := relPath
+		if err := runFile(relPath, "markov_bin", func() (FileSummary, error) {
+			return importMarkovFile(ctx, db, opts.DataDir, relPath)
+		}); err != nil {
+			_ = db.Close()
+			return summary, err
+		}
+	}
+
+	placeFiles, err := importPlace(ctx, db, opts.DataDir, opts)
+	if err != nil {
+		summary.Files = append(summary.Files, placeFiles...)
+		_ = db.Close()
+		return summary, err
+	}
+	summary.Files = append(summary.Files, placeFiles...)
+
 	completedAt := time.Now().Unix()
 	runFiles := make([]storage.ImportFileRecord, 0, len(summary.Files))
 	for _, f := range summary.Files {

@@ -1,10 +1,10 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
+	"pizza-son/internal/storage"
 	"sort"
 	"strings"
 	"sync"
@@ -18,32 +18,41 @@ type VoteBallot struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
-// VoteStore persists ballots to a local JSON file so results survive restarts.
+type VoteRepository interface {
+	AddVoteBallot(ctx context.Context, platform, channel, voter string, ranking []string, timestampNs int64) error
+	ListVoteBallots(ctx context.Context) ([]storage.VoteBallotRecord, error)
+}
+
+// VoteStore persists ballots in SQLite so results survive restarts.
 type VoteStore struct {
 	mu      sync.Mutex
-	path    string
-	ballots []VoteBallot
+	repo    VoteRepository
+	ballots []VoteBallot // in-memory fallback when repo is nil
 }
 
 var voteStoreInstance *VoteStore
 var voteStoreOnce sync.Once
+var voteRepo VoteRepository
+
+func SetVoteRepository(repo VoteRepository) {
+	voteRepo = repo
+	voteStoreInstance = nil
+	voteStoreOnce = sync.Once{}
+}
 
 func GetVoteStore() *VoteStore {
 	voteStoreOnce.Do(func() {
-		voteStoreInstance = NewVoteStore(filepath.Join("data", "votes.json"))
+		voteStoreInstance = NewVoteStore(voteRepo)
 	})
 	return voteStoreInstance
 }
 
-func NewVoteStore(path string) *VoteStore {
-	s := &VoteStore{path: path}
-	if data, err := os.ReadFile(path); err == nil {
-		var ballots []VoteBallot
-		if err := json.Unmarshal(data, &ballots); err == nil {
-			s.ballots = ballots
-		}
+func NewVoteStore(repos ...VoteRepository) *VoteStore {
+	var repo VoteRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
-	return s
+	return &VoteStore{repo: repo}
 }
 
 // AddBallot validates and stores a ballot. Ranking must be best -> worst,
@@ -79,32 +88,17 @@ func (s *VoteStore) AddBallot(voter string, ranking []string) (VoteBallot, error
 		Timestamp: time.Now().UTC(),
 	}
 
+	if s.repo != nil {
+		if err := s.repo.AddVoteBallot(context.Background(), "global", "", voter, cleaned, ballot.Timestamp.UnixNano()); err != nil {
+			return VoteBallot{}, err
+		}
+		return ballot, nil
+	}
+
 	s.mu.Lock()
 	s.ballots = append(s.ballots, ballot)
-	toSave := make([]VoteBallot, len(s.ballots))
-	copy(toSave, s.ballots)
 	s.mu.Unlock()
-
-	if err := s.save(toSave); err != nil {
-		return VoteBallot{}, err
-	}
 	return ballot, nil
-}
-
-func (s *VoteStore) save(ballots []VoteBallot) error {
-	if dir := filepath.Dir(s.path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	if ballots == nil {
-		ballots = []VoteBallot{}
-	}
-	data, err := json.MarshalIndent(ballots, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(s.path, data, 0o644)
 }
 
 type voteResults struct {
@@ -117,13 +111,31 @@ type voteResults struct {
 // Results tallies Borda points: in a ballot of n names, position i
 // (0 = best) scores n-1-i points.
 func (s *VoteStore) Results() voteResults {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	ballots := s.ballots
+	if s.repo != nil {
+		rows, err := s.repo.ListVoteBallots(context.Background())
+		if err != nil {
+			ballots = []VoteBallot{}
+		} else {
+			ballots = make([]VoteBallot, 0, len(rows))
+			for _, row := range rows {
+				ballots = append(ballots, VoteBallot{
+					Voter:     row.Voter,
+					Ranking:   row.Ranking,
+					Timestamp: time.Unix(0, row.TimestampNs).UTC(),
+				})
+			}
+		}
+	} else {
+		s.mu.Lock()
+		ballots = append([]VoteBallot{}, s.ballots...)
+		s.mu.Unlock()
+	}
 
 	totals := make(map[string]int)
 	appearances := make(map[string]int)
 	voterSet := make(map[string]bool)
-	for _, b := range s.ballots {
+	for _, b := range ballots {
 		n := len(b.Ranking)
 		for i, name := range b.Ranking {
 			totals[name] += n - 1 - i
@@ -140,7 +152,7 @@ func (s *VoteStore) Results() voteResults {
 	sort.Strings(voters)
 
 	return voteResults{
-		TotalBallots: len(s.ballots),
+		TotalBallots: len(ballots),
 		Totals:       totals,
 		Appearances:  appearances,
 		Voters:       voters,

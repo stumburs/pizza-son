@@ -1,77 +1,67 @@
 package services
 
 import (
-	"encoding/json"
-	"fmt"
+	"context"
 	"log"
 	"math/rand/v2"
-	"os"
+	"pizza-son/internal/storage"
 	"strings"
 	"sync"
 )
 
-const randomMapsDir = "data/randommaps"
+type RandomMapRepository interface {
+	LoadAllRandomMaps(ctx context.Context) (map[string][]string, error)
+	ReplaceChannelRandomMaps(ctx context.Context, platform, channel string, entries []string) error
+}
 
 type RandomMapService struct {
 	mu   sync.Mutex
+	repo RandomMapRepository
 	maps map[string][]string
 }
 
 var RandomMapServiceInstance *RandomMapService
 
-func NewRandomMapService() {
-	if err := os.MkdirAll(randomMapsDir, os.ModePerm); err != nil {
-		log.Println("[RandomMap] Failed to create randommaps directory:", err)
+func NewRandomMapService(repos ...RandomMapRepository) {
+	var repo RandomMapRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
-	RandomMapServiceInstance = &RandomMapService{
+	svc := &RandomMapService{
+		repo: repo,
 		maps: make(map[string][]string),
 	}
+	if repo != nil {
+		if maps, err := repo.LoadAllRandomMaps(context.Background()); err != nil {
+			log.Println("[RandomMap] Failed to load:", err)
+		} else {
+			svc.maps = maps
+		}
+	}
+	RandomMapServiceInstance = svc
 	log.Println("[RandomMap] Service initialized")
-}
-
-func randomMapsPath(channel string) string {
-	return fmt.Sprintf("%s/%s.json", randomMapsDir, channel)
 }
 
 func (s *RandomMapService) getOrLoad(channel string) []string {
 	if entries, ok := s.maps[channel]; ok {
 		return entries
 	}
-
-	path := randomMapsPath(channel)
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		s.maps[channel] = []string{}
-		return s.maps[channel]
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		log.Printf("[RandomMap] Failed to open randommaps for %s: %v", channel, err)
-		return []string{}
-	}
-	defer f.Close()
-
-	var entries []string
-	if err := json.NewDecoder(f).Decode(&entries); err != nil {
-		log.Printf("[RandomMap] Failed to decode randommaps for %s: %v", channel, err)
-		return []string{}
-	}
-
-	s.maps[channel] = entries
-	log.Printf("[RandomMap] Loaded %d entries for channel %s", len(entries), channel)
-	return entries
+	s.maps[channel] = []string{}
+	return s.maps[channel]
 }
 
 func (s *RandomMapService) save(channel string) {
-	f, err := os.Create(randomMapsPath(channel))
-	if err != nil {
-		log.Printf("[RandomMap] Failed to save randommaps for %s: %v", channel, err)
+	if s.repo == nil {
 		return
 	}
-	defer f.Close()
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	enc.Encode(s.maps[channel])
+	if err := s.repo.ReplaceChannelRandomMaps(
+		context.Background(),
+		storage.PlatformForChannel(channel),
+		channel,
+		s.maps[channel],
+	); err != nil {
+		log.Println("[RandomMap] Failed to save:", err)
+	}
 }
 
 func (s *RandomMapService) Add(channel, text string) (int, bool) {
@@ -120,6 +110,5 @@ func (s *RandomMapService) Random(channel string) (string, bool) {
 func (s *RandomMapService) Count(channel string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	return len(s.getOrLoad(channel))
 }

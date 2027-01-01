@@ -5,15 +5,24 @@ import (
 	"errors"
 	"image/color"
 	"image/png"
-	"os"
 	"path/filepath"
+	"pizza-son/internal/storage"
 	"testing"
 	"time"
 )
 
 func start(t *testing.T, dir string, now time.Time) *Store {
 	t.Helper()
-	store := NewStore(dir)
+	var repo Repository
+	if dir != "" {
+		db, err := storage.Open(filepath.Join(dir, "pizza-son.db"))
+		if err != nil {
+			t.Fatalf("open storage: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		repo = db
+	}
+	store := NewStore(repo)
 	store.now = func() time.Time { return now }
 	t.Cleanup(store.Close)
 	return store
@@ -240,16 +249,6 @@ func TestPersistenceRoundTrip(t *testing.T) {
 	store.SaveSnapshot()
 	store.Close()
 
-	// The event log must contain everything needed to rebuild the canvas.
-	eventFile := filepath.Join(dir, "events-2026-12.jsonl")
-	data, err := os.ReadFile(eventFile)
-	if err != nil {
-		t.Fatalf("read event log: %v", err)
-	}
-	if len(data) == 0 {
-		t.Fatal("event log is empty")
-	}
-
 	// Last placement was at now (t0+60s), so t0+90s is still cooling down.
 	reloaded := start(t, dir, now.Add(30*time.Second))
 	stats := reloaded.Stats()
@@ -264,7 +263,7 @@ func TestPersistenceRoundTrip(t *testing.T) {
 	}
 
 	// Cooldown survives a restart because LastPlaced is rebuilt from the log.
-	_, _, err = reloaded.AddPixel("anon-1", "", 7, 9, 7)
+	_, _, err := reloaded.AddPixel("anon-1", "", 7, 9, 7)
 	var cooldown *CooldownError
 	if !errors.As(err, &cooldown) {
 		t.Fatalf("expected cooldown after restart, got %v", err)
@@ -289,10 +288,6 @@ func TestReplayWithoutSnapshot(t *testing.T) {
 		t.Fatalf("second pixel: %v", err)
 	}
 	store.Close()
-
-	if err := os.Remove(filepath.Join(dir, "state.gob.gz")); err != nil && !os.IsNotExist(err) {
-		t.Fatalf("remove snapshot: %v", err)
-	}
 
 	reloaded := start(t, dir, now)
 	if got := reloaded.Revision(); got != 2 {

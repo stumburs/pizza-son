@@ -7,17 +7,25 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"pizza-son/internal/place"
+	"pizza-son/internal/storage"
 	"strings"
 	"testing"
 	"time"
-
-	"pizza-son/internal/place"
 )
 
 func setupPlaceStore(t *testing.T) *place.Store {
 	t.Helper()
-	store := place.NewStore(t.TempDir())
-	t.Cleanup(store.Close)
+	db, err := storage.Open(filepath.Join(t.TempDir(), "pizza-son.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := place.NewStore(db)
+	t.Cleanup(func() {
+		store.Close()
+		_ = db.Close()
+	})
 
 	old := placeStoreProvider
 	placeStoreProvider = func() *place.Store { return store }

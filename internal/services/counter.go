@@ -1,14 +1,12 @@
 package services
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
 	"log"
-	"os"
+	"pizza-son/internal/storage"
 	"sync"
 )
-
-const counterFile = "data/counters.json"
 
 type Counter struct {
 	Name    string `json:"name"`
@@ -17,58 +15,62 @@ type Counter struct {
 	Message string `json:"message"`
 }
 
+type CounterRepository interface {
+	LoadCounters(ctx context.Context) ([]storage.CounterRecord, error)
+	UpsertCounter(ctx context.Context, row storage.CounterRecord) error
+	DeleteCounter(ctx context.Context, platform, channel, name string) error
+}
+
 type CounterService struct {
 	mu       sync.Mutex
+	repo     CounterRepository
 	counters map[string]map[string]*Counter // channel -> name -> counter
 }
 
 var CounterServiceInstance *CounterService
 
-func NewCounterService() {
+func NewCounterService(repos ...CounterRepository) {
+	var repo CounterRepository
+	if len(repos) > 0 {
+		repo = repos[0]
+	}
 	svc := &CounterService{
+		repo:     repo,
 		counters: make(map[string]map[string]*Counter),
 	}
-	svc.load()
+	if repo != nil {
+		rows, err := repo.LoadCounters(context.Background())
+		if err != nil {
+			log.Println("[Counter] Failed to load:", err)
+		} else {
+			for _, row := range rows {
+				if _, ok := svc.counters[row.Channel]; !ok {
+					svc.counters[row.Channel] = make(map[string]*Counter)
+				}
+				svc.counters[row.Channel][row.Name] = &Counter{
+					Name: row.Name, Value: row.Value, Channel: row.Channel, Message: row.Message,
+				}
+			}
+			log.Printf("[Counter] Loaded %d counters", len(rows))
+		}
+	}
 	CounterServiceInstance = svc
 	log.Println("[Counter] Service initialized")
 }
 
-func (s *CounterService) load() {
-	data, err := os.ReadFile(counterFile)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return
-		}
-		log.Println("[Counter] Failed to load:", err)
+func (s *CounterService) save(c *Counter) {
+	if s.repo == nil {
 		return
 	}
-	var flat []*Counter
-	if err := json.Unmarshal(data, &flat); err != nil {
-		log.Println("[Counter] Failed to parse:", err)
-		return
+	if err := s.repo.UpsertCounter(context.Background(), storage.CounterRecord{
+		Platform: storage.PlatformForChannel(c.Channel),
+		Channel:  c.Channel,
+		Name:     c.Name,
+		Value:    c.Value,
+		Message:  c.Message,
+	}); err != nil {
+		log.Println("[Counter] Failed to save:", err)
 	}
-	for _, c := range flat {
-		if _, ok := s.counters[c.Channel]; !ok {
-			s.counters[c.Channel] = make(map[string]*Counter)
-		}
-		s.counters[c.Channel][c.Name] = c
-	}
-	log.Printf("[Counter] Loaded %d counters", len(flat))
-}
-
-func (s *CounterService) save() {
-	flat := make([]*Counter, 0)
-	for _, counters := range s.counters {
-		for _, c := range counters {
-			flat = append(flat, c)
-		}
-	}
-	data, err := json.MarshalIndent(flat, "", "  ")
-	if err != nil {
-		log.Println("[Counter] Failed to marshal:", err)
-		return
-	}
-	os.WriteFile(counterFile, data, 0644)
 }
 
 func (s *CounterService) Add(channel, name, message string) error {
@@ -83,8 +85,9 @@ func (s *CounterService) Add(channel, name, message string) error {
 	if message == "" {
 		message = fmt.Sprintf("%s: {}", name)
 	}
-	s.counters[channel][name] = &Counter{Name: name, Value: 0, Channel: channel, Message: message}
-	s.save()
+	c := &Counter{Name: name, Value: 0, Channel: channel, Message: message}
+	s.counters[channel][name] = c
+	s.save(c)
 	return nil
 }
 
@@ -95,7 +98,11 @@ func (s *CounterService) Remove(channel, name string) error {
 		return fmt.Errorf("counter %q not found", name)
 	}
 	delete(s.counters[channel], name)
-	s.save()
+	if s.repo != nil {
+		if err := s.repo.DeleteCounter(context.Background(), storage.PlatformForChannel(channel), channel, name); err != nil {
+			log.Println("[Counter] Failed to delete:", err)
+		}
+	}
 	return nil
 }
 
@@ -107,7 +114,7 @@ func (s *CounterService) Increment(channel, name string) (int, error) {
 		return 0, fmt.Errorf("counter %q not found", name)
 	}
 	c.Value++
-	s.save()
+	s.save(c)
 	return c.Value, nil
 }
 
@@ -119,7 +126,7 @@ func (s *CounterService) Set(channel, name string, value int) error {
 		return fmt.Errorf("counter %q not found", name)
 	}
 	c.Value = value
-	s.save()
+	s.save(c)
 	return nil
 }
 

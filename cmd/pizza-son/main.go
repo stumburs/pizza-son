@@ -8,6 +8,7 @@ import (
 	"pizza-son/internal/bot"
 	"pizza-son/internal/commands"
 	"pizza-son/internal/config"
+	"pizza-son/internal/place"
 	"pizza-son/internal/platform/discord"
 	"pizza-son/internal/platform/fluxer"
 	"pizza-son/internal/platform/twitch"
@@ -34,26 +35,30 @@ func main() {
 	}
 	defer db.Close()
 
+	place.SetRepository(db)
+	web.SetVoteRepository(db)
+	commands.SetSignupRepository(db)
+
 	// Services
 	services.NewTwitchService()
 	services.NewOllamaService()
-	services.NewMarkovService()
+	services.NewMarkovService(db)
 	services.NewAdaService(db)
 	services.NewQuoteService(db)
-	services.NewCurrencyService()
+	services.NewCurrencyService(db)
 	services.NewRNNService()
-	services.NewLoggerService()
+	services.NewLoggerService(db)
 	services.NewActivityService(db)
 	services.NewStreamStatsService(db)
 	services.NewChannelSettingsService(db)
-	services.NewMudwrestleService()
+	services.NewMudwrestleService(db)
 	services.NewPredictionService()
 	services.NewSevenTVService(db)
 	services.NewNotificationService(db)
-	services.NewCounterService()
+	services.NewCounterService(db)
 	services.BertServiceInstance = services.NewBertService(db)
-	services.NewTMKnowledgeService()
-	services.NewRandomMapService()
+	services.NewTMKnowledgeService(db)
+	services.NewRandomMapService(db)
 
 	// Command registry
 	registry := bot.NewRegistry(config.Get().Bot.Prefix)

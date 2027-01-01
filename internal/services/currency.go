@@ -1,15 +1,20 @@
 package services
 
 import (
+	"context"
 	"log"
-	"pizza-son/internal/store"
 	"sort"
 	"sync"
 )
 
+type CurrencyRepository interface {
+	LoadCurrencyBalances(ctx context.Context, platform string) (map[string]int, error)
+	UpsertCurrencyBalances(ctx context.Context, platform string, balances map[string]int) error
+}
+
 type CurrencyService struct {
 	mu       sync.Mutex
-	store    *store.Store[map[string]int]
+	repo     CurrencyRepository
 	balances map[string]int // key - user ID
 }
 
@@ -20,31 +25,33 @@ type UserBalance struct {
 
 var CurrencyServiceInstance *CurrencyService
 
-func NewCurrencyService() {
-	s := store.New("data/currency/balances.json", &map[string]int{})
-	s.EnsureDir()
-	svc := &CurrencyService{
-		store:    s,
-		balances: *s.Data(),
+func NewCurrencyService(repos ...CurrencyRepository) {
+	var repo CurrencyRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
-	svc.load()
+	svc := &CurrencyService{
+		repo:     repo,
+		balances: make(map[string]int),
+	}
+	if repo != nil {
+		balances, err := repo.LoadCurrencyBalances(context.Background(), "twitch")
+		if err != nil {
+			log.Println("[Currency] Failed to load balances:", err)
+		} else {
+			svc.balances = balances
+			log.Printf("[Currency] Loaded %d balances", len(balances))
+		}
+	}
 	CurrencyServiceInstance = svc
 	log.Println("[Currency] Service initialized")
 }
 
-func (s *CurrencyService) load() {
-	ok, err := s.store.LoadIfExists()
-	if err != nil {
-		log.Println("[Currency] Failed to load balances:", err)
+func (s *CurrencyService) save(updates map[string]int) {
+	if s.repo == nil || len(updates) == 0 {
 		return
 	}
-	if ok {
-		log.Printf("[Currency] Loaded %d balances", len(s.balances))
-	}
-}
-
-func (s *CurrencyService) save() {
-	if err := s.store.Save(); err != nil {
+	if err := s.repo.UpsertCurrencyBalances(context.Background(), "twitch", updates); err != nil {
 		log.Println("[Currency] Failed to save balances:", err)
 	}
 }
@@ -59,7 +66,7 @@ func (s *CurrencyService) Add(userID string, amount int) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.balances[userID] += amount
-	s.save()
+	s.save(map[string]int{userID: s.balances[userID]})
 	return s.balances[userID]
 }
 
@@ -74,7 +81,7 @@ func (s *CurrencyService) Deduct(userID string, amount int) (int, bool) {
 	if s.balances[userID] < 0 {
 		s.balances[userID] = 0
 	}
-	s.save()
+	s.save(map[string]int{userID: s.balances[userID]})
 	return s.balances[userID], true
 }
 
@@ -82,7 +89,7 @@ func (s *CurrencyService) Set(userID string, amount int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.balances[userID] = amount
-	s.save()
+	s.save(map[string]int{userID: amount})
 }
 
 func (s *CurrencyService) Give(fromID, toID string, amount int) (int, bool) {
@@ -93,7 +100,7 @@ func (s *CurrencyService) Give(fromID, toID string, amount int) (int, bool) {
 	}
 	s.balances[fromID] -= amount
 	s.balances[toID] += amount
-	s.save()
+	s.save(map[string]int{fromID: s.balances[fromID], toID: s.balances[toID]})
 	return s.balances[fromID], true
 }
 

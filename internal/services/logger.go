@@ -1,95 +1,61 @@
 package services
 
 import (
-	"encoding/json"
+	"context"
 	"log"
-	"os"
 	"pizza-son/internal/models"
+	"pizza-son/internal/storage"
 	"sync"
 	"time"
 )
 
-const logsDir = "data/logs"
-
-type LogEntry struct {
-	Username    string `json:"username"`
-	Message     string `json:"message"`
-	Timestamp   int64  `json:"timestamp"`
-	Channel     string `json:"channel"`
-	FirstMsg    bool   `json:"first_msg"`
-	Subscriber  bool   `json:"subscriber"`
-	VIP         bool   `json:"vip"`
-	Mod         bool   `json:"mod"`
-	Broadcaster bool   `json:"broadcaster"`
+type ChatLogRepository interface {
+	InsertChatLog(ctx context.Context, entry storage.ChatLogEntry) error
 }
 
 type LoggerService struct {
-	mu       sync.Mutex
-	files    map[string]*os.File
-	encoders map[string]*json.Encoder
+	mu   sync.Mutex
+	repo ChatLogRepository
 }
 
 var LoggerServiceInstance *LoggerService
 
-func NewLoggerService() {
-	if err := os.MkdirAll(logsDir, os.ModePerm); err != nil {
-		log.Fatal("[Logger] Failed to create logs directory:", err)
+func NewLoggerService(repos ...ChatLogRepository) {
+	var repo ChatLogRepository
+	if len(repos) > 0 {
+		repo = repos[0]
 	}
-	LoggerServiceInstance = &LoggerService{
-		files:    make(map[string]*os.File),
-		encoders: make(map[string]*json.Encoder),
-	}
+	LoggerServiceInstance = &LoggerService{repo: repo}
 	log.Println("[Logger] Service initialized")
 }
 
-func (s *LoggerService) getOrOpenFile(channel string) *json.Encoder {
-	if enc, ok := s.encoders[channel]; ok {
-		return enc
-	}
-
-	path := logsDir + "/" + channel + ".jsonl"
-
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		log.Printf("[Logger] Failed to open log file for %s: %v", channel, err)
-		return nil
-	}
-
-	s.files[channel] = f
-	s.encoders[channel] = json.NewEncoder(f)
-	return s.encoders[channel]
-}
-
 func (s *LoggerService) Log(msg models.Message) {
+	if s == nil || s.repo == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	enc := s.getOrOpenFile(msg.Channel)
-	if enc == nil {
-		return
+	platform := string(msg.Platform)
+	channel := msg.Channel
+	if platform == "" {
+		platform = storage.PlatformForChannel(channel)
 	}
-
-	entry := LogEntry{
+	entry := storage.ChatLogEntry{
+		Platform:    platform,
+		Channel:     channel,
 		Username:    msg.User.Name,
 		Message:     msg.Text,
-		Timestamp:   time.Now().UnixMilli(),
-		Channel:     msg.Channel,
+		TimestampMs: time.Now().UnixMilli(),
 		FirstMsg:    msg.FirstMessage,
 		Subscriber:  msg.User.IsSubscriber,
 		VIP:         msg.User.IsVIP,
 		Mod:         msg.User.IsMod,
 		Broadcaster: msg.User.IsBroadcaster,
 	}
-
-	if err := enc.Encode(entry); err != nil {
+	if err := s.repo.InsertChatLog(context.Background(), entry); err != nil {
 		log.Printf("[Logger] Failed to write log entry: %v", err)
 	}
 }
 
-func (s *LoggerService) Close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, f := range s.files {
-		f.Close()
-	}
-}
+func (s *LoggerService) Close() {}

@@ -15,15 +15,12 @@
 package place
 
 import (
-	"bufio"
 	"bytes"
-	"compress/gzip"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/gob"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -32,6 +29,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"pizza-son/internal/storage"
 	"sort"
 	"strings"
 	"sync"
@@ -238,10 +236,20 @@ type diskSnapshot struct {
 	SavedAt     time.Time
 }
 
+// Repository is the small storage interface used by the place store.
+type Repository interface {
+	LoadPlaceSalt(ctx context.Context) ([]byte, bool, error)
+	SavePlaceSalt(ctx context.Context, salt []byte) error
+	LoadPlaceUsers(ctx context.Context) (map[string]string, error)
+	SetPlaceUserName(ctx context.Context, userID, name string) error
+	ListPlaceEvents(ctx context.Context) ([]storage.PlaceEvent, error)
+	InsertPlaceEvent(ctx context.Context, event storage.PlaceEvent) error
+}
+
 // Store holds the canvas, derived statistics and live subscribers.
 type Store struct {
-	dir string
-	now func() time.Time
+	repo Repository
+	now  func() time.Time
 
 	mu          sync.RWMutex
 	canvas      []byte
@@ -261,9 +269,6 @@ type Store struct {
 
 	salt []byte
 
-	eventFile  *os.File
-	eventMonth string
-
 	clientsMu sync.Mutex
 	clients   map[chan StreamMessage]struct{}
 	closed    bool
@@ -276,16 +281,24 @@ type Store struct {
 	statsAt    time.Time
 	statsCache *Stats
 
-	snapMu              sync.Mutex
-	lastSnapshotRev     uint64
-	eventsSinceSnapshot int64
-	snapshotAt          time.Time
-
 	done      chan struct{}
 	closeOnce sync.Once
 }
 
-// DefaultDir is where the production store lives.
+var (
+	defaultRepo  Repository
+	defaultStore *Store
+	defaultOnce  sync.Once
+)
+
+// SetRepository configures the database repository used by the default store.
+func SetRepository(repo Repository) {
+	defaultRepo = repo
+	defaultStore = nil
+	defaultOnce = sync.Once{}
+}
+
+// DefaultDir is kept for callers that still ask where the legacy files lived.
 func DefaultDir() string {
 	if dir := strings.TrimSpace(os.Getenv("PIZZA_SON_PLACE_DIR")); dir != "" {
 		return dir
@@ -293,29 +306,23 @@ func DefaultDir() string {
 	return filepath.Join("data", "place")
 }
 
-var (
-	defaultStore *Store
-	defaultOnce  sync.Once
-)
-
 // GetStore returns the process-wide store, creating it on first use.
 func GetStore() *Store {
 	defaultOnce.Do(func() {
-		defaultStore = NewStore(DefaultDir())
+		defaultStore = NewStore(defaultRepo)
 	})
 	return defaultStore
 }
 
-// NewStore opens or creates a store. Passing an empty directory keeps it
-// in-memory (used by tests).
-func NewStore(dir string) *Store {
+// NewStore opens or creates a store. A nil repository keeps it in-memory.
+func NewStore(repo Repository) *Store {
 	canvas := make([]byte, Width*Height)
 	for i := range canvas {
 		canvas[i] = byte(DefaultColor)
 	}
 
 	s := &Store{
-		dir:        dir,
+		repo:       repo,
 		now:        func() time.Time { return time.Now().UTC() },
 		canvas:     canvas,
 		lastPlaced: make([]int64, Width*Height),
@@ -328,18 +335,9 @@ func NewStore(dir string) *Store {
 		done:       make(chan struct{}),
 	}
 
-	if dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			log.Printf("[Place] Failed to create data directory %s: %v", dir, err)
-		}
-	}
-
 	s.loadSalt()
 	s.loadUsers()
-	s.loadSnapshot()
 	s.replayEvents()
-	s.openEventFile()
-	go s.snapshotLoop()
 	return s
 }
 
@@ -396,7 +394,11 @@ func (s *Store) SetName(user, raw string) (string, error) {
 	} else {
 		s.names[user] = name
 	}
-	s.saveUsersLocked()
+	if s.repo != nil {
+		if err := s.repo.SetPlaceUserName(context.Background(), user, name); err != nil {
+			log.Printf("[Place] Failed to save user name: %v", err)
+		}
+	}
 	return name, nil
 }
 
@@ -454,8 +456,6 @@ func (s *Store) AddPixel(user, ipHash string, x, y, colorIndex int) (Event, time
 	s.applyEventLocked(event)
 
 	next := now.Add(Cooldown)
-	s.eventsSinceSnapshot++
-	triggerSnapshot := s.eventsSinceSnapshot >= snapshotEveryEvents
 	s.broadcastLocked(StreamMessage{
 		Type:     "pixel",
 		Revision: event.Revision,
@@ -464,9 +464,6 @@ func (s *Store) AddPixel(user, ipHash string, x, y, colorIndex int) (Event, time
 	ev := *event
 	s.mu.Unlock()
 
-	if triggerSnapshot {
-		go s.SaveSnapshot()
-	}
 	return ev, next, nil
 }
 
@@ -559,80 +556,13 @@ func (s *Store) Stats() Stats {
 	return stats
 }
 
-// SaveSnapshot writes the current derived state to disk. It is safe to call
-// concurrently; the event log remains the source of truth.
-func (s *Store) SaveSnapshot() {
-	if s.dir == "" {
-		return
-	}
+// SaveSnapshot is retained for compatibility; SQLite is already durable.
+func (s *Store) SaveSnapshot() {}
 
-	s.snapMu.Lock()
-	defer s.snapMu.Unlock()
-
-	s.mu.RLock()
-	if s.revision == s.lastSnapshotRev {
-		s.mu.RUnlock()
-		return
-	}
-	snap := diskSnapshot{
-		Version:     snapshotVersion,
-		Revision:    s.revision,
-		EventCount:  s.eventCount,
-		Canvas:      append([]byte(nil), s.canvas...),
-		LastPlaced:  append([]int64(nil), s.lastPlaced...),
-		Changes:     append([]uint32(nil), s.changes...),
-		LastUser:    append([]uint32(nil), s.lastUser...),
-		UserIDs:     append([]string(nil), s.userIDs...),
-		Users:       make(map[string]*userStats, len(s.users)),
-		ColorTotals: s.colorTotals,
-		First:       publicEvent(s.first),
-		Last:        publicEvent(s.last),
-		Recent:      append([]Event(nil), s.recent...),
-		SavedAt:     s.now().UTC(),
-	}
-	for id, u := range s.users {
-		copy := *u
-		snap.Users[id] = &copy
-	}
-	s.mu.RUnlock()
-
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	if err := gob.NewEncoder(gz).Encode(&snap); err != nil {
-		_ = gz.Close()
-		log.Printf("[Place] Failed to encode snapshot: %v", err)
-		return
-	}
-	if err := gz.Close(); err != nil {
-		log.Printf("[Place] Failed to compress snapshot: %v", err)
-		return
-	}
-
-	path := filepath.Join(s.dir, "state.gob.gz")
-	if err := writeFileAtomic(path, buf.Bytes(), 0o644); err != nil {
-		log.Printf("[Place] Failed to write snapshot: %v", err)
-		return
-	}
-
-	s.mu.Lock()
-	if snap.Revision > s.lastSnapshotRev {
-		s.lastSnapshotRev = snap.Revision
-	}
-	// Keep the counter accurate if events arrived while the snapshot was being
-	// written; those events are in the log and will be in the next snapshot.
-	s.eventsSinceSnapshot = s.eventCount - snap.EventCount
-	if s.eventsSinceSnapshot < 0 {
-		s.eventsSinceSnapshot = 0
-	}
-	s.snapshotAt = snap.SavedAt
-	s.mu.Unlock()
-}
-
-// Close flushes a final snapshot and releases the event log and subscribers.
+// Close releases subscribers.
 func (s *Store) Close() {
 	s.closeOnce.Do(func() {
 		close(s.done)
-		s.SaveSnapshot()
 
 		s.clientsMu.Lock()
 		s.closed = true
@@ -641,27 +571,7 @@ func (s *Store) Close() {
 			close(ch)
 		}
 		s.clientsMu.Unlock()
-
-		s.mu.Lock()
-		if s.eventFile != nil {
-			_ = s.eventFile.Close()
-			s.eventFile = nil
-		}
-		s.mu.Unlock()
 	})
-}
-
-func (s *Store) snapshotLoop() {
-	ticker := time.NewTicker(defaultSnapshotEvery)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-s.done:
-			return
-		case <-ticker.C:
-			s.SaveSnapshot()
-		}
-	}
 }
 
 func (s *Store) broadcastLocked(msg StreamMessage) {
@@ -898,9 +808,10 @@ func (s *Store) displayName(id string) string {
 }
 
 func (s *Store) loadSalt() {
-	if s.dir != "" {
-		path := filepath.Join(s.dir, "ip-salt")
-		if data, err := os.ReadFile(path); err == nil && len(data) >= 16 {
+	if s.repo != nil {
+		if data, ok, err := s.repo.LoadPlaceSalt(context.Background()); err != nil {
+			log.Printf("[Place] Failed to load IP salt: %v", err)
+		} else if ok && len(data) >= 16 {
 			s.salt = data
 			return
 		}
@@ -912,24 +823,20 @@ func (s *Store) loadSalt() {
 		salt = sum[:]
 	}
 	s.salt = salt
-	if s.dir != "" {
-		if err := writeFileAtomic(filepath.Join(s.dir, "ip-salt"), salt, 0o600); err != nil {
+	if s.repo != nil {
+		if err := s.repo.SavePlaceSalt(context.Background(), salt); err != nil {
 			log.Printf("[Place] Failed to write IP salt: %v", err)
 		}
 	}
 }
 
 func (s *Store) loadUsers() {
-	if s.dir == "" {
+	if s.repo == nil {
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.dir, "users.json"))
+	names, err := s.repo.LoadPlaceUsers(context.Background())
 	if err != nil {
-		return
-	}
-	var names map[string]string
-	if err := json.Unmarshal(data, &names); err != nil {
-		log.Printf("[Place] Failed to read users.json: %v", err)
+		log.Printf("[Place] Failed to read place users: %v", err)
 		return
 	}
 	for id, name := range names {
@@ -940,185 +847,52 @@ func (s *Store) loadUsers() {
 	}
 }
 
-func (s *Store) saveUsersLocked() {
-	if s.dir == "" {
-		return
-	}
-	data, err := json.MarshalIndent(s.names, "", "  ")
-	if err != nil {
-		log.Printf("[Place] Failed to encode users.json: %v", err)
-		return
-	}
-	if err := writeFileAtomic(filepath.Join(s.dir, "users.json"), data, 0o644); err != nil {
-		log.Printf("[Place] Failed to write users.json: %v", err)
-	}
-}
-
-func (s *Store) loadSnapshot() {
-	if s.dir == "" {
-		return
-	}
-	path := filepath.Join(s.dir, "state.gob.gz")
-	file, err := os.Open(path)
-	if err != nil {
-		return
-	}
-	defer file.Close()
-
-	gz, err := gzip.NewReader(file)
-	if err != nil {
-		log.Printf("[Place] Failed to open snapshot: %v", err)
-		return
-	}
-	defer gz.Close()
-
-	var snap diskSnapshot
-	if err := gob.NewDecoder(gz).Decode(&snap); err != nil {
-		log.Printf("[Place] Failed to decode snapshot: %v", err)
-		return
-	}
-	if snap.Version != snapshotVersion ||
-		len(snap.Canvas) != Width*Height ||
-		len(snap.LastPlaced) != Width*Height ||
-		len(snap.Changes) != Width*Height ||
-		len(snap.LastUser) != Width*Height {
-		log.Printf("[Place] Ignoring incompatible snapshot")
-		return
-	}
-	for _, v := range snap.Canvas {
-		if int(v) >= len(Palette) {
-			log.Printf("[Place] Ignoring snapshot with invalid color index")
-			return
-		}
-	}
-	for _, userIdx := range snap.LastUser {
-		if int(userIdx) >= len(snap.UserIDs) && userIdx != 0 {
-			log.Printf("[Place] Ignoring snapshot with invalid user reference")
-			return
-		}
-	}
-
-	s.canvas = snap.Canvas
-	s.lastPlaced = snap.LastPlaced
-	s.changes = snap.Changes
-	s.lastUser = snap.LastUser
-	s.userIDs = snap.UserIDs
-	s.userIndex = make(map[string]uint32, len(s.userIDs))
-	for i, id := range s.userIDs {
-		s.userIndex[id] = uint32(i)
-	}
-	s.users = snap.Users
-	if s.users == nil {
-		s.users = make(map[string]*userStats)
-	}
-	for id := range s.users {
-		s.userIndexLocked(id)
-	}
-	s.colorTotals = snap.ColorTotals
-	s.first = snap.First
-	s.last = snap.Last
-	s.recent = snap.Recent
-	s.revision = snap.Revision
-	s.eventCount = snap.EventCount
-	s.lastSnapshotRev = snap.Revision
-	s.snapshotAt = snap.SavedAt
-	s.eventsSinceSnapshot = 0
-}
-
 func (s *Store) replayEvents() {
-	if s.dir == "" {
+	if s.repo == nil {
 		return
 	}
-	files, err := filepath.Glob(filepath.Join(s.dir, "events-*.jsonl"))
+	rows, err := s.repo.ListPlaceEvents(context.Background())
 	if err != nil {
+		log.Printf("[Place] Failed to load events: %v", err)
 		return
 	}
-	sort.Strings(files)
-
-	for _, path := range files {
-		if !s.snapshotAt.IsZero() {
-			if month, ok := eventFileMonth(path); ok {
-				if monthIndex(month) < monthIndex(s.snapshotAt) {
-					continue
-				}
-			}
+	for _, row := range rows {
+		event := Event{
+			Revision:  uint64(row.Revision),
+			User:      row.UserID,
+			Name:      row.Name,
+			IPHash:    row.IpHash,
+			X:         int(row.X),
+			Y:         int(row.Y),
+			Color:     int(row.Color),
+			Timestamp: time.Unix(0, row.TimestampNs).UTC(),
 		}
-
-		file, err := os.Open(path)
-		if err != nil {
+		if event.Revision != 0 && event.Revision <= s.revision {
 			continue
 		}
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 32*1024), 1<<20)
-		for scanner.Scan() {
-			line := bytes.TrimSpace(scanner.Bytes())
-			if len(line) == 0 {
-				continue
-			}
-			var event Event
-			if err := json.Unmarshal(line, &event); err != nil {
-				continue
-			}
-			if event.Revision != 0 && event.Revision <= s.revision {
-				continue
-			}
-			if event.Revision == 0 {
-				event.Revision = s.revision + 1
-			}
-			s.applyEventLocked(&event)
+		if event.Revision == 0 {
+			event.Revision = s.revision + 1
 		}
-		_ = file.Close()
+		s.applyEventLocked(&event)
 	}
-}
-
-func (s *Store) openEventFile() {
-	if s.dir == "" {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.openEventFileLocked(); err != nil {
-		log.Printf("[Place] Failed to open event log: %v", err)
-	}
-}
-
-func (s *Store) openEventFileLocked() error {
-	if s.dir == "" {
-		return nil
-	}
-	month := s.now().UTC().Format("2006-01")
-	if s.eventFile != nil && s.eventMonth == month {
-		return nil
-	}
-	if s.eventFile != nil {
-		_ = s.eventFile.Close()
-		s.eventFile = nil
-	}
-	path := filepath.Join(s.dir, "events-"+month+".jsonl")
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	s.eventFile = file
-	s.eventMonth = month
-	return nil
 }
 
 func (s *Store) appendEventLocked(event *Event) {
-	if s.dir == "" {
+	if s.repo == nil {
 		return
 	}
-	if err := s.openEventFileLocked(); err != nil {
-		log.Printf("[Place] Failed to open event log: %v", err)
-		return
-	}
-	data, err := json.Marshal(event)
-	if err != nil {
-		log.Printf("[Place] Failed to encode event: %v", err)
-		return
-	}
-	data = append(data, '\n')
-	if _, err := s.eventFile.Write(data); err != nil {
+	if err := s.repo.InsertPlaceEvent(context.Background(), storage.PlaceEvent{
+		Revision:    int64(event.Revision),
+		Platform:    "global",
+		Channel:     "",
+		UserID:      event.User,
+		Name:        event.Name,
+		IpHash:      event.IPHash,
+		X:           int64(event.X),
+		Y:           int64(event.Y),
+		Color:       int64(event.Color),
+		TimestampNs: event.Timestamp.UnixNano(),
+	}); err != nil {
 		log.Printf("[Place] Failed to append event: %v", err)
 	}
 }

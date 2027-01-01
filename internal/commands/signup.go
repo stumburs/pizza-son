@@ -1,11 +1,12 @@
 package commands
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"pizza-son/internal/bot"
 	"pizza-son/internal/services"
-	"pizza-son/internal/store"
+	"pizza-son/internal/storage"
 	"strings"
 	"time"
 )
@@ -21,22 +22,60 @@ type SignupEntry struct {
 	FirstMessage        bool   `json:"first_message"`
 }
 
-var signupStore = store.New("data/signups.json", &[]SignupEntry{})
+type SignupRepository interface {
+	ListSignups(ctx context.Context) ([]storage.SignupRecord, error)
+	InsertSignup(ctx context.Context, row storage.SignupRecord) error
+}
+
+var signupRepo SignupRepository
+
+func SetSignupRepository(repo SignupRepository) {
+	signupRepo = repo
+}
 
 func loadSignups() ([]SignupEntry, error) {
-	ok, err := signupStore.LoadIfExists()
+	if signupRepo == nil {
+		return []SignupEntry{}, nil
+	}
+	rows, err := signupRepo.ListSignups(context.Background())
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return []SignupEntry{}, nil
+	entries := make([]SignupEntry, 0, len(rows))
+	for _, row := range rows {
+		entries = append(entries, SignupEntry{
+			UserID:              row.UserID,
+			Username:            row.Username,
+			DisplayName:         row.DisplayName,
+			TwitchURL:           row.TwitchURL,
+			SignedUpAt:          time.Unix(row.SignedUpAtS, 0).Format(time.RFC3339),
+			SignedUpFrom:        row.Channel,
+			SignedUpFromViewers: row.SignedUpFromViewers,
+			FirstMessage:        row.FirstMessage,
+		})
 	}
-	return *signupStore.Data(), nil
+	return entries, nil
 }
 
-func saveSignups(entries []SignupEntry) error {
-	*signupStore.Data() = entries
-	return signupStore.Save()
+func saveSignup(entry SignupEntry) error {
+	if signupRepo == nil {
+		return nil
+	}
+	signedUpAt, err := time.Parse(time.RFC3339, entry.SignedUpAt)
+	if err != nil {
+		signedUpAt = time.Now()
+	}
+	return signupRepo.InsertSignup(context.Background(), storage.SignupRecord{
+		Platform:            "twitch",
+		Channel:             entry.SignedUpFrom,
+		UserID:              entry.UserID,
+		Username:            entry.Username,
+		DisplayName:         entry.DisplayName,
+		TwitchURL:           entry.TwitchURL,
+		SignedUpAtS:         signedUpAt.Unix(),
+		SignedUpFromViewers: entry.SignedUpFromViewers,
+		FirstMessage:        entry.FirstMessage,
+	})
 }
 
 func init() {
@@ -82,8 +121,7 @@ func init() {
 				FirstMessage:        ctx.Message.FirstMessage,
 			}
 
-			entries = append(entries, entry)
-			if err := saveSignups(entries); err != nil {
+			if err := saveSignup(entry); err != nil {
 				log.Println("[Signup] Failed to save signups:", err)
 				ctx.Client.Reply(ctx.Message.Channel, ctx.Message.ID, "Something went wrong, please try again later.")
 				return

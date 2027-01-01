@@ -6,12 +6,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"pizza-son/internal/storage"
 	"testing"
 )
 
 func setupVoteStore(t *testing.T) *VoteStore {
 	t.Helper()
-	store := NewVoteStore(filepath.Join(t.TempDir(), "votes.json"))
+	db, err := storage.Open(filepath.Join(t.TempDir(), "pizza-son.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	store := NewVoteStore(db)
 	// Make sure GetVoteStore never overwrites the test instance afterwards.
 	voteStoreOnce.Do(func() {})
 	old := voteStoreInstance
@@ -69,14 +75,17 @@ func TestVoteValidation(t *testing.T) {
 }
 
 func TestVotePersistenceRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "sub", "votes.json")
-	store := NewVoteStore(path)
+	db, err := storage.Open(filepath.Join(t.TempDir(), "pizza-son.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := NewVoteStore(db)
 	if _, err := store.AddBallot("alice", []string{"a", "b", "c"}); err != nil {
 		t.Fatalf("AddBallot: %v", err)
 	}
 
-	reloaded := NewVoteStore(path)
+	reloaded := NewVoteStore(db)
 	res := reloaded.Results()
 	if res.TotalBallots != 1 {
 		t.Fatalf("reloaded ballots = %d, want 1", res.TotalBallots)

@@ -308,6 +308,13 @@ type Quote struct {
 	CreatedAt string
 }
 
+type RandomMap struct {
+	Platform string
+	Channel  string
+	Position int64
+	Entry    string
+}
+
 type Signup struct {
 	ID                  int64
 	Platform            string
