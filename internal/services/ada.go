@@ -11,8 +11,6 @@ import (
 	"sync"
 )
 
-const adaDataDir = "data/ada"
-
 var defaultDatabase = []ConversationPair{
 	{"Hi!", "Hello! How are you?"},
 	{"Hello!", "Hi there!"},

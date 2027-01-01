@@ -19,8 +19,6 @@ import (
 )
 
 const (
-	notificationsDir      = "data/notifications"
-	notificationsFile     = "state.json"
 	notificationInterval  = time.Minute
 	notificationMaxAge    = 5 * time.Minute
 	notificationHTTPLimit = 15 * time.Second

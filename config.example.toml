@@ -73,3 +73,8 @@ channels = ["channel_id"]
 # origin = "https://fluxer.example.com"
 # token = "self_hosted_bot_token"
 # channels = ["channel_id"]
+
+[storage]
+# SQLite database holding all bot data. Defaults to data/pizza-son.db.
+# PIZZA_SON_DB environment variable overrides this when set.
+path = "data/pizza-son.db"

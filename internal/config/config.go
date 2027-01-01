@@ -30,6 +30,10 @@ type FluxerInstance struct {
 	Channels []string `toml:"channels"` // Channel IDs the bot is allowed to participate in
 }
 
+type StorageConfig struct {
+	Path string `toml:"path"`
+}
+
 type Config struct {
 	Twitch struct {
 		User            string `toml:"user"`
@@ -79,6 +83,8 @@ type Config struct {
 	Fluxer struct {
 		Instances []FluxerInstance `toml:"instances"`
 	} `toml:"fluxer"`
+
+	Storage *StorageConfig `toml:"storage,omitempty"`
 }
 
 var cfg *Config

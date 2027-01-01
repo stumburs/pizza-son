@@ -11,10 +11,6 @@ import (
 )
 
 const (
-	activityDir       = "data/activity"
-	activityStatsFile = "stats.json"
-	activityEventsDir = "events"
-
 	activityDayFormat  = "2006-01-02"
 	activityHourFormat = "2006-01-02 15:00"
 

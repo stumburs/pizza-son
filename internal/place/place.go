@@ -1,17 +1,8 @@
 // Package place implements the public 1000x1000 pixel canvas.
 //
-// Every placement is appended to a monthly JSONL log in the data directory:
-//
-//	data/place/events-2026-12.jsonl
-//
-// One JSON object per line, for example:
-//
-//	{"rev":1,"user":"anon-a1b2c3d4e5","name":"alice","ip":"…","x":10,"y":20,"color":5,"ts":"2026-12-08T12:00:00Z"}
-//
-// That log is the source of truth for the canvas and can be replayed to build a
-// timelapse. Periodic gob+gzip snapshots (state.gob.gz) keep restarts fast, but
-// they are only a cache: replaying the event log must always produce the same
-// canvas.
+// Every placement is stored in the SQLite place_events table. Those rows are
+// the source of truth for the canvas and are replayed on startup to build the
+// in-memory canvas and statistics.
 package place
 
 import (
@@ -44,12 +35,9 @@ const (
 
 	Cooldown = 60 * time.Second
 
-	recentLimit          = 20
-	streamBuffer         = 256
-	snapshotEveryEvents  = 5000
-	snapshotVersion      = 3
-	statsCacheTTL        = 3 * time.Second
-	defaultSnapshotEvery = 5 * time.Minute
+	recentLimit   = 20
+	streamBuffer  = 256
+	statsCacheTTL = 3 * time.Second
 )
 
 // Color is one selectable palette entry.
@@ -217,23 +205,6 @@ type userStats struct {
 	First      time.Time
 	Last       time.Time
 	LastPlaced time.Time
-}
-
-type diskSnapshot struct {
-	Version     int
-	Revision    uint64
-	EventCount  int64
-	Canvas      []byte
-	LastPlaced  []int64
-	Changes     []uint32
-	LastUser    []uint32
-	UserIDs     []string
-	Users       map[string]*userStats
-	ColorTotals [32]int64
-	First       *Event
-	Last        *Event
-	Recent      []Event
-	SavedAt     time.Time
 }
 
 // Repository is the small storage interface used by the place store.
@@ -919,60 +890,4 @@ func cleanName(raw string) (string, error) {
 		return "", ErrNameTooLong
 	}
 	return name, nil
-}
-
-func eventFileMonth(path string) (time.Time, bool) {
-	base := filepath.Base(path)
-	if !strings.HasPrefix(base, "events-") || !strings.HasSuffix(base, ".jsonl") {
-		return time.Time{}, false
-	}
-	raw := strings.TrimSuffix(strings.TrimPrefix(base, "events-"), ".jsonl")
-	month, err := time.Parse("2006-01", raw)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return month, true
-}
-
-func monthIndex(t time.Time) int {
-	return t.Year()*12 + int(t.Month())
-}
-
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	dir := filepath.Dir(path)
-	if dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		_ = os.Remove(tmpName)
-	}()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		// Windows cannot rename over an existing file.
-		if removeErr := os.Remove(path); removeErr != nil && !os.IsNotExist(removeErr) {
-			return err
-		}
-		if err := os.Rename(tmpName, path); err != nil {
-			return err
-		}
-	}
-	return nil
 }

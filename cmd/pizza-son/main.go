@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 	"os/signal"
@@ -8,6 +9,7 @@ import (
 	"pizza-son/internal/bot"
 	"pizza-son/internal/commands"
 	"pizza-son/internal/config"
+	"pizza-son/internal/importer"
 	"pizza-son/internal/place"
 	"pizza-son/internal/platform/discord"
 	"pizza-son/internal/platform/fluxer"
@@ -15,6 +17,7 @@ import (
 	"pizza-son/internal/services"
 	"pizza-son/internal/storage"
 	"pizza-son/internal/web"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -25,15 +28,44 @@ func main() {
 	}
 	config.Load("config.toml")
 
-	dbPath := os.Getenv("PIZZA_SON_DB")
+	dbPath := ""
+	if cfg := config.Current(); cfg != nil && cfg.Storage != nil {
+		dbPath = strings.TrimSpace(cfg.Storage.Path)
+	}
+	if dbPath == "" {
+		dbPath = strings.TrimSpace(os.Getenv("PIZZA_SON_DB"))
+	}
 	if dbPath == "" {
 		dbPath = filepath.Join("data", "pizza-son.db")
+	}
+
+	legacyDir := "data"
+	legacyExists := importer.LegacyDataExists(legacyDir)
+	if legacyExists {
+		if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+			log.Fatalf("[Storage] Legacy data found in %s but database %s does not exist. Run: %s",
+				legacyDir, dbPath, importer.LegacyImportCommand(legacyDir, dbPath))
+		} else if err != nil {
+			log.Fatalf("[Storage] Failed to check database %s: %v", dbPath, err)
+		}
 	}
 	db, err := storage.Open(dbPath)
 	if err != nil {
 		log.Fatalf("[Storage] Failed to open database %s: %v", dbPath, err)
 	}
 	defer db.Close()
+	if legacyExists {
+		completed, err := db.HasCompletedImport(context.Background())
+		if err != nil {
+			_ = db.Close()
+			log.Fatalf("[Storage] Failed to check import status: %v", err)
+		}
+		if !completed {
+			_ = db.Close()
+			log.Fatalf("[Storage] Legacy data found in %s but database %s has no completed import. Run: %s",
+				legacyDir, dbPath, importer.LegacyImportCommand(legacyDir, dbPath))
+		}
+	}
 
 	place.SetRepository(db)
 	web.SetVoteRepository(db)
