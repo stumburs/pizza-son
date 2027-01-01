@@ -89,6 +89,7 @@ func importBertFile(ctx context.Context, db *storage.DB, dataDir string, opts Op
 		channels = append(channels, channel)
 	}
 	sort.Strings(channels)
+	resolver := buildLegacyBertZoneResolver(legacy)
 	now := time.Now()
 	for _, channel := range channels {
 		ch := legacy[channel]
@@ -97,12 +98,21 @@ func importBertFile(ctx context.Context, db *storage.DB, dataDir string, opts Op
 		}
 		migrateLegacyBertCounts(ch, now)
 		platform := storage.PlatformForChannel(channel)
-		input := bertInputFromLegacy(ch)
-		if err := db.ReplaceBertChannel(ctx, platform, channel, input); err != nil {
+		channelWarnings, err := prepareLegacyBertTimelines(channel, ch, resolver)
+		if err != nil {
 			fs.Status = "error"
 			fs.Message = fmt.Sprintf("%s channel %s: %v", filepath.Join("bertcheck", "stats.json"), channel, err)
 			return fs, fmt.Errorf("%s channel %s: %w", filepath.Join("bertcheck", "stats.json"), channel, err)
 		}
+		input := bertInputFromLegacy(ch)
+		dbWarnings, err := db.ReplaceBertChannelWithWarnings(ctx, platform, channel, input)
+		if err != nil {
+			fs.Status = "error"
+			fs.Message = fmt.Sprintf("%s channel %s: %v", filepath.Join("bertcheck", "stats.json"), channel, err)
+			return fs, fmt.Errorf("%s channel %s: %w", filepath.Join("bertcheck", "stats.json"), channel, err)
+		}
+		channelWarnings = append(channelWarnings, dbWarnings...)
+		fs.Warnings = append(fs.Warnings, channelWarnings...)
 		summary, ok, err := db.LoadBertChannelSummary(ctx, platform, channel)
 		if err != nil || !ok {
 			fs.Status = "error"
@@ -116,7 +126,13 @@ func importBertFile(ctx context.Context, db *storage.DB, dataDir string, opts Op
 			fs.Message = err.Error()
 			return fs, fmt.Errorf("verify channel %s activation log: %w", channel, err)
 		}
-		if err := verifyBertChannel(summary, logRows, ch); err != nil {
+		if len(channelWarnings) == 0 {
+			if err := verifyBertChannel(summary, logRows, ch); err != nil {
+				fs.Status = "error"
+				fs.Message = fmt.Sprintf("verify channel %s: %v", channel, err)
+				return fs, fmt.Errorf("verify channel %s: %w", channel, err)
+			}
+		} else if err := verifyBertActivationLog(logRows, ch.ActivationLog); err != nil {
 			fs.Status = "error"
 			fs.Message = fmt.Sprintf("verify channel %s: %v", channel, err)
 			return fs, fmt.Errorf("verify channel %s: %w", channel, err)
@@ -131,7 +147,7 @@ func importBertFile(ctx context.Context, db *storage.DB, dataDir string, opts Op
 			newTotal += u.TotalActivations
 		}
 		rawEvents := len(logRows)
-		baseline := oldTotal - rawEvents
+		baseline := newTotal - rawEvents
 		if baseline < 0 {
 			baseline = 0
 		}
@@ -156,6 +172,88 @@ func importBertFile(ctx context.Context, db *storage.DB, dataDir string, opts Op
 	}
 	fs.Status = "ok"
 	return fs, nil
+}
+
+func buildLegacyBertZoneResolver(legacy map[string]*legacyBertChannel) *legacyZoneResolver {
+	resolver := newLegacyZoneResolver()
+	for _, ch := range legacy {
+		if ch == nil {
+			continue
+		}
+		for _, act := range ch.ActivationLog {
+			resolver.add(act.Timestamp)
+		}
+		for _, ev := range ch.GoldenzazabertEvents {
+			resolver.add(ev.Timestamp)
+		}
+		for _, st := range ch.UserStats {
+			for _, rec := range st.BertRecords {
+				resolver.add(rec.FirstSeen)
+				resolver.add(rec.LastSeen)
+			}
+		}
+	}
+	resolver.finalize()
+	return resolver
+}
+
+func prepareLegacyBertTimelines(channel string, ch *legacyBertChannel, resolver *legacyZoneResolver) ([]string, error) {
+	if !resolver.active() {
+		return nil, nil
+	}
+	rawChannelDist := make(map[string]map[string]int)
+	rawUserDist := make(map[string]map[string]map[string]int)
+	for _, act := range ch.ActivationLog {
+		if act.Timestamp.IsZero() {
+			continue
+		}
+		oldKey := legacyHourKey(act.Timestamp)
+		newKey := currentHourKey(act.Timestamp)
+		if rawChannelDist[oldKey] == nil {
+			rawChannelDist[oldKey] = make(map[string]int)
+		}
+		rawChannelDist[oldKey][newKey]++
+		if rawUserDist[act.Username] == nil {
+			rawUserDist[act.Username] = make(map[string]map[string]int)
+		}
+		if rawUserDist[act.Username][oldKey] == nil {
+			rawUserDist[act.Username][oldKey] = make(map[string]int)
+		}
+		rawUserDist[act.Username][oldKey][newKey]++
+	}
+
+	var warnings []string
+	scope := fmt.Sprintf("bert aggregate for channel %q", channel)
+	oldChannelHourly := ch.HourlyActivations
+	convertedChannelHourly, err := convertLegacyHourlyMap(oldChannelHourly, rawChannelDist, resolver, scope, &warnings)
+	if err != nil {
+		return warnings, err
+	}
+	convertedChannelDaily, err := convertLegacyDailyMap(
+		ch.DailyActivations, oldChannelHourly, convertedChannelHourly, rawChannelDist, resolver, scope, &warnings)
+	if err != nil {
+		return warnings, err
+	}
+	ch.HourlyActivations = convertedChannelHourly
+	ch.DailyActivations = convertedChannelDaily
+
+	for user, st := range ch.UserStats {
+		userScope := fmt.Sprintf("bert aggregate for channel %q user %q", channel, user)
+		oldUserHourly := st.HourlyActivations
+		convertedUserHourly, err := convertLegacyHourlyMap(oldUserHourly, rawUserDist[user], resolver, userScope, &warnings)
+		if err != nil {
+			return warnings, err
+		}
+		convertedUserDaily, err := convertLegacyDailyMap(
+			st.DailyActivations, oldUserHourly, convertedUserHourly, rawUserDist[user], resolver, userScope, &warnings)
+		if err != nil {
+			return warnings, err
+		}
+		st.HourlyActivations = convertedUserHourly
+		st.DailyActivations = convertedUserDaily
+		ch.UserStats[user] = st
+	}
+	return warnings, nil
 }
 
 func migrateLegacyBertCounts(ch *legacyBertChannel, now time.Time) {
@@ -326,15 +424,19 @@ func verifyBertChannel(summary storage.BertChannelSummary, logRows []storage.Ber
 	}
 
 	// Activation log.
-	if len(logRows) != len(ch.ActivationLog) {
-		return fmt.Errorf("activation log count mismatch: got %d, want %d", len(logRows), len(ch.ActivationLog))
+	return verifyBertActivationLog(logRows, ch.ActivationLog)
+}
+
+func verifyBertActivationLog(logRows []storage.BertActivationRow, want []legacyBertActivation) error {
+	if len(logRows) != len(want) {
+		return fmt.Errorf("activation log count mismatch: got %d, want %d", len(logRows), len(want))
 	}
-	for i, want := range ch.ActivationLog {
+	for i, expected := range want {
 		got := logRows[i]
-		if got.Username != want.Username || got.Bert != want.Bert ||
-			got.TimestampNs != want.Timestamp.UnixNano() ||
-			got.IsZaza != want.IsZaza || got.IsZazaL != want.IsZazaL || got.DoubleZaza != want.DoubleZaza {
-			return fmt.Errorf("activation log row %d mismatch: got %+v, want %+v", i, got, want)
+		if got.Username != expected.Username || got.Bert != expected.Bert ||
+			got.TimestampNs != expected.Timestamp.UnixNano() ||
+			got.IsZaza != expected.IsZaza || got.IsZazaL != expected.IsZazaL || got.DoubleZaza != expected.DoubleZaza {
+			return fmt.Errorf("activation log row %d mismatch: got %+v, want %+v", i, got, expected)
 		}
 	}
 	return nil

@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -265,15 +266,29 @@ func TestImportBertNegativeDifferenceIsReported(t *testing.T) {
 	}
 	dataDir := writeBertFixture(t, data)
 	dbPath := filepath.Join(t.TempDir(), "pizza-son.db")
-	_, err := Run(context.Background(), Options{DataDir: dataDir, DBPath: dbPath})
-	if err == nil {
-		t.Fatal("expected negative difference error")
+	summary, err := Run(context.Background(), Options{DataDir: dataDir, DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("negative difference should be reported as warning, got error: %v", err)
 	}
-	if !strings.Contains(err.Error(), "irreconcilable") && !strings.Contains(err.Error(), "negative") {
-		t.Errorf("error = %q, want irreconcilable/negative report", err)
+	if len(summary.Files) != 1 || len(summary.Files[0].Warnings) == 0 {
+		t.Fatalf("summary missing warnings: %+v", summary)
 	}
-	if _, statErr := os.Stat(dbPath); !os.IsNotExist(statErr) {
-		t.Errorf("target database should not exist after failed verification")
+	var out bytes.Buffer
+	summary.Print(&out)
+	if !strings.Contains(out.String(), "negative difference") || !strings.Contains(out.String(), "using raw events") {
+		t.Errorf("summary output = %q, want negative difference warning", out.String())
+	}
+	if summary.Files[0].OldTotal != 1 || summary.Files[0].NewTotal != 2 {
+		t.Errorf("old/new totals = %d/%d, want 1/2", summary.Files[0].OldTotal, summary.Files[0].NewTotal)
+	}
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := services.NewBertService(db)
+	if got := svc.GetUserStats("chan", "alice").TotalBertchecks; got != 2 {
+		t.Errorf("raw-source total = %d, want 2", got)
 	}
 }
 
@@ -355,6 +370,78 @@ func TestImportBertDestinationTimezoneDSTFallBack(t *testing.T) {
 	}
 	if summary.ChannelHours[hour] != 2 || summary.ChannelDays[day] != 2 {
 		t.Errorf("DST timelines = hours %v days %v", summary.ChannelHours, summary.ChannelDays)
+	}
+}
+
+func TestImportBertMixedLegacyAndUTCWallClock(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.UTC
+	defer func() { time.Local = oldLocal }()
+
+	east2 := time.FixedZone("EET", 2*60*60)
+	first := time.Date(2026, 10, 31, 1, 30, 0, 0, east2) // 2026-10-30 23:30 UTC
+	second := time.Date(2026, 10, 31, 1, 45, 0, 0, east2)
+	later := time.Date(2026, 12, 6, 16, 40, 0, 0, time.UTC)
+	data := map[string]*legacyBertChannel{
+		"chan": {
+			Berts: []string{"bert"},
+			UserStats: map[string]legacyUserStats{
+				"alice": {
+					TotalActivations: 4,
+					BertRecords: map[string]legacyBertRecord{
+						"bert": {Count: 4, FirstSeen: first, LastSeen: later},
+					},
+					HourlyActivations: map[string]int{
+						"2026-10-31 01:00": 3,
+						"2026-12-06 16:00": 1,
+					},
+					DailyActivations: map[string]int{
+						"2026-10-31": 3,
+						"2026-12-06": 1,
+					},
+				},
+			},
+			HourlyActivations: map[string]int{
+				"2026-10-31 01:00": 3,
+				"2026-12-06 16:00": 1,
+			},
+			DailyActivations: map[string]int{
+				"2026-10-31": 3,
+				"2026-12-06": 1,
+			},
+			ActivationLog: []legacyBertActivation{
+				{Username: "alice", Bert: "bert", Timestamp: first},
+				{Username: "alice", Bert: "bert", Timestamp: second},
+				{Username: "alice", Bert: "bert", Timestamp: later},
+			},
+		},
+	}
+	dataDir := writeBertFixture(t, data)
+	dbPath := filepath.Join(t.TempDir(), "pizza-son.db")
+	summary, err := Run(context.Background(), Options{DataDir: dataDir, DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(summary.Files) != 1 || summary.Files[0].Status != "ok" || len(summary.Files[0].Warnings) != 0 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	got, ok, err := db.LoadBertChannelSummary(context.Background(), "twitch", "chan")
+	if err != nil || !ok {
+		t.Fatalf("summary: %v %v", ok, err)
+	}
+	if got.ChannelHours["2026-10-30 23:00"] != 3 || got.ChannelHours["2026-12-06 16:00"] != 1 || len(got.ChannelHours) != 2 {
+		t.Errorf("channel hours = %v", got.ChannelHours)
+	}
+	if got.ChannelDays["2026-10-30"] != 3 || got.ChannelDays["2026-12-06"] != 1 || len(got.ChannelDays) != 2 {
+		t.Errorf("channel days = %v", got.ChannelDays)
+	}
+	if got.UserHours["alice"]["2026-10-30 23:00"] != 3 || got.UserDays["alice"]["2026-10-30"] != 3 {
+		t.Errorf("user timelines = %v / %v", got.UserHours, got.UserDays)
 	}
 }
 

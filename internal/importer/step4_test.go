@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -67,7 +68,7 @@ func TestImportStreamsWithHistoryAndBaseline(t *testing.T) {
 	}
 }
 
-func TestImportStreamsNegativeDifferenceFails(t *testing.T) {
+func TestImportStreamsNegativeDifferenceIsReported(t *testing.T) {
 	dataDir := t.TempDir()
 	start := time.Date(2026, 10, 25, 18, 0, 0, 0, time.UTC)
 	legacy := legacyStreamStatsData{
@@ -79,15 +80,26 @@ func TestImportStreamsNegativeDifferenceFails(t *testing.T) {
 	raw, _ := json.Marshal(legacy)
 	writeFixtureFile(t, dataDir, "streams/stats.json", string(raw))
 	dbPath := filepath.Join(t.TempDir(), "pizza-son.db")
-	_, err := Run(context.Background(), Options{DataDir: dataDir, DBPath: dbPath})
-	if err == nil {
-		t.Fatal("expected negative stream difference error")
+	summary, err := Run(context.Background(), Options{DataDir: dataDir, DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("negative stream difference should be a warning, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "irreconcilable") || !strings.Contains(err.Error(), "negative") {
-		t.Errorf("error = %q", err)
+	if len(summary.Files) != 1 || len(summary.Files[0].Warnings) == 0 {
+		t.Fatalf("summary missing warnings: %+v", summary)
 	}
-	if _, statErr := os.Stat(dbPath); !os.IsNotExist(statErr) {
-		t.Error("target database should not exist after failure")
+	var out bytes.Buffer
+	summary.Print(&out)
+	if !strings.Contains(out.String(), "negative difference") || !strings.Contains(out.String(), "using stream history") {
+		t.Errorf("summary = %q, want negative difference warning", out.String())
+	}
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	services.NewStreamStatsService(db)
+	if got := services.StreamStatsInstance.Snapshot().TotalSeconds; got != 3600 {
+		t.Errorf("total = %d, want 3600 (history wins)", got)
 	}
 }
 
@@ -276,7 +288,76 @@ func TestImportActivityDSTFallBack(t *testing.T) {
 	}
 }
 
-func TestImportActivityNegativeDifferenceFails(t *testing.T) {
+func TestImportActivityMixedLegacyAndUTCWallClock(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.UTC
+	defer func() { time.Local = oldLocal }()
+
+	east2 := time.FixedZone("EET", 2*60*60)
+	first := time.Date(2026, 10, 31, 1, 30, 0, 0, east2) // 2026-10-30 23:30 UTC
+	second := time.Date(2026, 10, 31, 1, 45, 0, 0, east2)
+	later := time.Date(2026, 12, 6, 16, 40, 0, 0, time.UTC)
+	dataDir := t.TempDir()
+	legacy := legacyActivityData{
+		Version: 1,
+		Channels: map[string]*legacyChannelActivity{
+			"chan": {
+				Platform: "twitch",
+				Messages: legacyActivityMetric{
+					Total: 4,
+					Hourly: map[string]int{
+						"2026-10-31 01:00": 3,
+						"2026-12-06 16:00": 1,
+					},
+					Daily: map[string]int{
+						"2026-10-31": 3,
+						"2026-12-06": 1,
+					},
+				},
+				Users: map[string]*legacyActivityUser{
+					"alice": {Messages: 4, FirstSeen: first, LastSeen: later},
+				},
+			},
+		},
+	}
+	rawStats, _ := json.Marshal(legacy)
+	writeFixtureFile(t, dataDir, "activity/stats.json", string(rawStats))
+	var lines []string
+	for _, ts := range []time.Time{first, second, later} {
+		line, _ := json.Marshal(legacyActivityEvent{
+			Kind: "message", Timestamp: ts, Channel: "chan", Platform: "twitch", Username: "alice",
+		})
+		lines = append(lines, string(line))
+	}
+	writeFixtureFile(t, dataDir, "activity/events/events-2026-10-31.jsonl", strings.Join(lines, "\n")+"\n")
+
+	dbPath := filepath.Join(t.TempDir(), "pizza-son.db")
+	summary, err := Run(context.Background(), Options{DataDir: dataDir, DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(summary.Files) != 2 || summary.Files[0].Status != "ok" || len(summary.Files[0].Warnings) != 0 {
+		t.Fatalf("summary = %+v", summary.Files)
+	}
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	services.NewActivityService(db)
+	ch, ok := services.ActivityServiceInstance.ChannelStats("chan")
+	if !ok {
+		t.Fatal("channel missing")
+	}
+	if ch.Messages.Hourly["2026-10-30 23:00"] != 3 || ch.Messages.Hourly["2026-12-06 16:00"] != 1 || len(ch.Messages.Hourly) != 2 {
+		t.Errorf("hourly = %v", ch.Messages.Hourly)
+	}
+	if ch.Messages.Daily["2026-10-30"] != 3 || ch.Messages.Daily["2026-12-06"] != 1 || len(ch.Messages.Daily) != 2 {
+		t.Errorf("daily = %v", ch.Messages.Daily)
+	}
+}
+
+func TestImportActivityNegativeDifferenceIsReported(t *testing.T) {
 	dataDir := t.TempDir()
 	base := time.Date(2026, 10, 25, 12, 0, 0, 0, time.Local)
 	legacy := legacyActivityData{
@@ -294,11 +375,26 @@ func TestImportActivityNegativeDifferenceFails(t *testing.T) {
 	line, _ := json.Marshal(ev)
 	writeFixtureFile(t, dataDir, "activity/events/events-2026-10-25.jsonl", fmt.Sprintf("%s\n", line))
 	dbPath := filepath.Join(t.TempDir(), "pizza-son.db")
-	_, err := Run(context.Background(), Options{DataDir: dataDir, DBPath: dbPath})
-	if err == nil {
-		t.Fatal("expected negative activity difference error")
+	summary, err := Run(context.Background(), Options{DataDir: dataDir, DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("negative activity difference should be a warning, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "irreconcilable") || !strings.Contains(err.Error(), "negative") {
-		t.Errorf("error = %q", err)
+	if len(summary.Files) != 2 || len(summary.Files[0].Warnings) == 0 {
+		t.Fatalf("summary missing warnings: %+v", summary)
+	}
+	var out bytes.Buffer
+	summary.Print(&out)
+	if !strings.Contains(out.String(), "negative difference") {
+		t.Errorf("summary = %q, want negative warning", out.String())
+	}
+	db, err := storage.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	services.NewActivityService(db)
+	ch, ok := services.ActivityServiceInstance.ChannelStats("chan")
+	if !ok || ch.Messages.Total != 1 {
+		t.Errorf("activity stats = %+v, %v; want raw message total 1", ch, ok)
 	}
 }

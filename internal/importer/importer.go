@@ -45,6 +45,7 @@ type FileSummary struct {
 	Channels        []ChannelSummary
 	Status          string
 	Message         string
+	Warnings        []string
 }
 
 type Summary struct {
@@ -66,6 +67,9 @@ func (s Summary) Print(w io.Writer) {
 		for _, ch := range f.Channels {
 			fmt.Fprintf(w, "  channel %s (%s): records_read=%d records_inserted=%d records_skipped=%d old_total=%d new_total=%d raw_events=%d baseline=%d\n",
 				ch.Channel, ch.Platform, ch.RecordsRead, ch.RecordsInserted, ch.RecordsSkipped, ch.OldTotal, ch.NewTotal, ch.RawEvents, ch.Baseline)
+		}
+		for _, warning := range f.Warnings {
+			fmt.Fprintf(w, "  warning: %s\n", warning)
 		}
 	}
 	for _, warning := range s.Warnings {

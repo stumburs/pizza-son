@@ -458,50 +458,63 @@ type rawBertRecord struct {
 // ReplaceBertChannel rewrites one channel's raw activations, catalog, gold
 // events and baseline tables so the combined queries reproduce input exactly.
 func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, input BertChannelInput) error {
+	_, err := db.ReplaceBertChannelWithWarnings(ctx, platform, channel, input)
+	return err
+}
+
+// ReplaceBertChannelWithWarnings is ReplaceBertChannel but returns warnings
+// for legacy aggregates that were lower than the raw event records. Raw events
+// remain authoritative in those cases; baseline rows are not made negative.
+func (db *DB) ReplaceBertChannelWithWarnings(ctx context.Context, platform, channel string, input BertChannelInput) ([]string, error) {
+	return db.replaceBertChannel(ctx, platform, channel, input)
+}
+
+func (db *DB) replaceBertChannel(ctx context.Context, platform, channel string, input BertChannelInput) ([]string, error) {
+	var warnings []string
 	tx, err := db.sql.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return warnings, err
 	}
 	defer tx.Rollback()
 	q := db.q.WithTx(tx)
 
 	if err := q.EnsureBertChannel(ctx, EnsureBertChannelParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	if err := q.DeleteBertCatalog(ctx, DeleteBertCatalogParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	for i, name := range input.Berts {
 		if err := q.InsertBertCatalog(ctx, InsertBertCatalogParams{
 			Platform: platform, Channel: channel, Position: int64(i), Name: name,
 		}); err != nil {
-			return fmt.Errorf("insert bert catalog %s/%s %q: %w", platform, channel, name, err)
+			return warnings, fmt.Errorf("insert bert catalog %s/%s %q: %w", platform, channel, name, err)
 		}
 	}
 
 	if err := q.DeleteBertActivations(ctx, DeleteBertActivationsParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	if err := q.DeleteGoldenzazabertEvents(ctx, DeleteGoldenzazabertEventsParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	if err := q.DeleteBertBaselines(ctx, DeleteBertBaselinesParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	if err := q.DeleteBertBaselineUserTotals(ctx, DeleteBertBaselineUserTotalsParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	if err := q.DeleteBertBaselineChannelHours(ctx, DeleteBertBaselineChannelHoursParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	if err := q.DeleteBertBaselineUserHours(ctx, DeleteBertBaselineUserHoursParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	if err := q.DeleteBertBaselineChannelDays(ctx, DeleteBertBaselineChannelDaysParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 	if err := q.DeleteBertBaselineUserDays(ctx, DeleteBertBaselineUserDaysParams{Platform: platform, Channel: channel}); err != nil {
-		return err
+		return warnings, err
 	}
 
 	rawRecords := make(map[string]map[string]*rawBertRecord)
@@ -521,7 +534,7 @@ func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, 
 			IsZazaL:     boolInt(activation.IsZazaL),
 			DoubleZaza:  boolInt(activation.DoubleZaza),
 		}); err != nil {
-			return err
+			return warnings, err
 		}
 		recs := rawRecords[activation.Username]
 		if recs == nil {
@@ -569,35 +582,35 @@ func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, 
 		if err := q.InsertGoldenzazabertEvent(ctx, InsertGoldenzazabertEventParams{
 			Platform: platform, Channel: channel, Username: event.Username, TimestampNs: event.TimestampNs,
 		}); err != nil {
-			return err
+			return warnings, err
 		}
 	}
 
 	// Channel hourly timelines.
-	channelHourBase, err := computeHourBaselines(platform, channel, "", input.HourlyActivations, rawChannelHours)
+	channelHourBase, err := computeHourBaselines(platform, channel, "", input.HourlyActivations, rawChannelHours, &warnings)
 	if err != nil {
-		return err
+		return warnings, err
 	}
 	for key, count := range channelHourBase {
 		hourStart, err := parseLocalHourKey(key)
 		if err != nil {
-			return err
+			return warnings, err
 		}
 		if err := q.InsertBertBaselineChannelHour(ctx, InsertBertBaselineChannelHourParams{
 			Platform: platform, Channel: channel, HourStartS: hourStart, Count: int64(count),
 		}); err != nil {
-			return err
+			return warnings, err
 		}
 	}
-	channelDayBase, err := computeDayBaselines(platform, channel, "", input.DailyActivations, rawChannelDays, channelHourBase)
+	channelDayBase, err := computeDayBaselines(platform, channel, "", input.DailyActivations, rawChannelDays, channelHourBase, &warnings)
 	if err != nil {
-		return err
+		return warnings, err
 	}
 	for day, count := range channelDayBase {
 		if err := q.InsertBertBaselineChannelDay(ctx, InsertBertBaselineChannelDayParams{
 			Platform: platform, Channel: channel, LocalDay: day, Count: int64(count),
 		}); err != nil {
-			return err
+			return warnings, err
 		}
 	}
 
@@ -611,30 +624,30 @@ func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, 
 		st := input.UserStats[user]
 
 		// Per-user hourly/day timelines.
-		userHourBase, err := computeHourBaselines(platform, channel, user, st.HourlyActivations, rawUserHours[user])
+		userHourBase, err := computeHourBaselines(platform, channel, user, st.HourlyActivations, rawUserHours[user], &warnings)
 		if err != nil {
-			return err
+			return warnings, err
 		}
 		for key, count := range userHourBase {
 			hourStart, err := parseLocalHourKey(key)
 			if err != nil {
-				return err
+				return warnings, err
 			}
 			if err := q.InsertBertBaselineUserHour(ctx, InsertBertBaselineUserHourParams{
 				Platform: platform, Channel: channel, Username: user, HourStartS: hourStart, Count: int64(count),
 			}); err != nil {
-				return err
+				return warnings, err
 			}
 		}
-		userDayBase, err := computeDayBaselines(platform, channel, user, st.DailyActivations, rawUserDays[user], userHourBase)
+		userDayBase, err := computeDayBaselines(platform, channel, user, st.DailyActivations, rawUserDays[user], userHourBase, &warnings)
 		if err != nil {
-			return err
+			return warnings, err
 		}
 		for day, count := range userDayBase {
 			if err := q.InsertBertBaselineUserDay(ctx, InsertBertBaselineUserDayParams{
 				Platform: platform, Channel: channel, Username: user, LocalDay: day, Count: int64(count),
 			}); err != nil {
-				return err
+				return warnings, err
 			}
 		}
 
@@ -663,16 +676,20 @@ func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, 
 			diffZazaL := record.ZazaLCount - raw.zazaL
 			diffDouble := record.DoubleZazaCount - raw.double
 			if diffCount < 0 {
-				return &BertDiffError{Platform: platform, Channel: channel, User: user, Bert: bert, Field: "count", Stored: int64(record.Count), Derived: int64(raw.count)}
+				warnings = append(warnings, negativeBertWarning(platform, channel, user, bert, "count", int64(record.Count), int64(raw.count)))
+				diffCount = 0
 			}
 			if diffZaza < 0 {
-				return &BertDiffError{Platform: platform, Channel: channel, User: user, Bert: bert, Field: "zaza_count", Stored: int64(record.ZazaCount), Derived: int64(raw.zaza)}
+				warnings = append(warnings, negativeBertWarning(platform, channel, user, bert, "zaza_count", int64(record.ZazaCount), int64(raw.zaza)))
+				diffZaza = 0
 			}
 			if diffZazaL < 0 {
-				return &BertDiffError{Platform: platform, Channel: channel, User: user, Bert: bert, Field: "zaza_l_count", Stored: int64(record.ZazaLCount), Derived: int64(raw.zazaL)}
+				warnings = append(warnings, negativeBertWarning(platform, channel, user, bert, "zaza_l_count", int64(record.ZazaLCount), int64(raw.zazaL)))
+				diffZazaL = 0
 			}
 			if diffDouble < 0 {
-				return &BertDiffError{Platform: platform, Channel: channel, User: user, Bert: bert, Field: "double_zaza_count", Stored: int64(record.DoubleZazaCount), Derived: int64(raw.double)}
+				warnings = append(warnings, negativeBertWarning(platform, channel, user, bert, "double_zaza_count", int64(record.DoubleZazaCount), int64(raw.double)))
+				diffDouble = 0
 			}
 
 			// Always keep a baseline row per legacy record. Besides the count
@@ -690,7 +707,7 @@ func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, 
 				FirstSeenNs:     nullInt64(record.FirstSeenNs),
 				LastSeenNs:      nullInt64(record.LastSeenNs),
 			}); err != nil {
-				return err
+				return warnings, err
 			}
 		}
 
@@ -701,16 +718,20 @@ func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, 
 		residualZazaLs := st.TotalZazaLs - sumZazaL
 		residualDouble := st.TotalDoubleZazas - sumDouble
 		if residualActivations < 0 {
-			return &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "total_activations", Stored: int64(st.TotalActivations), Derived: int64(sumCount)}
+			warnings = append(warnings, negativeBertWarning(platform, channel, user, "", "total_activations", int64(st.TotalActivations), int64(sumCount)))
+			residualActivations = 0
 		}
 		if residualZazas < 0 {
-			return &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "total_zazas", Stored: int64(st.TotalZazas), Derived: int64(sumZaza)}
+			warnings = append(warnings, negativeBertWarning(platform, channel, user, "", "total_zazas", int64(st.TotalZazas), int64(sumZaza)))
+			residualZazas = 0
 		}
 		if residualZazaLs < 0 {
-			return &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "total_zaza_ls", Stored: int64(st.TotalZazaLs), Derived: int64(sumZazaL)}
+			warnings = append(warnings, negativeBertWarning(platform, channel, user, "", "total_zaza_ls", int64(st.TotalZazaLs), int64(sumZazaL)))
+			residualZazaLs = 0
 		}
 		if residualDouble < 0 {
-			return &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "total_double_zazas", Stored: int64(st.TotalDoubleZazas), Derived: int64(sumDouble)}
+			warnings = append(warnings, negativeBertWarning(platform, channel, user, "", "total_double_zazas", int64(st.TotalDoubleZazas), int64(sumDouble)))
+			residualDouble = 0
 		}
 		if err := q.InsertBertBaselineUserTotal(ctx, InsertBertBaselineUserTotalParams{
 			Platform:    platform,
@@ -721,7 +742,7 @@ func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, 
 			ZazaLs:      int64(residualZazaLs),
 			DoubleZazas: int64(residualDouble),
 		}); err != nil {
-			return err
+			return warnings, err
 		}
 	}
 
@@ -729,11 +750,16 @@ func (db *DB) ReplaceBertChannel(ctx context.Context, platform, channel string, 
 	// totals inconsistent; check raw users were covered.
 	for user := range rawRecords {
 		if _, ok := input.UserStats[user]; !ok {
-			return &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "total_activations", Stored: 0, Derived: int64(countRawUserRecords(rawRecords[user]))}
+			warnings = append(warnings, negativeBertWarning(platform, channel, user, "", "total_activations", 0, int64(countRawUserRecords(rawRecords[user]))))
 		}
 	}
 
-	return tx.Commit()
+	return warnings, tx.Commit()
+}
+
+func negativeBertWarning(platform, channel, user, bert, field string, stored, derived int64) string {
+	e := &BertDiffError{Platform: platform, Channel: channel, User: user, Bert: bert, Field: field, Stored: stored, Derived: derived}
+	return e.Error() + "; using raw events for this aggregate instead of clamping"
 }
 
 func countRawUserRecords(recs map[string]*rawBertRecord) int {
@@ -744,7 +770,7 @@ func countRawUserRecords(recs map[string]*rawBertRecord) int {
 	return total
 }
 
-func computeHourBaselines(platform, channel, user string, combined, raw map[string]int) (map[string]int, error) {
+func computeHourBaselines(platform, channel, user string, combined, raw map[string]int, warnings *[]string) (map[string]int, error) {
 	keys := make(map[string]struct{}, len(combined)+len(raw))
 	for key := range combined {
 		keys[key] = struct{}{}
@@ -757,7 +783,9 @@ func computeHourBaselines(platform, channel, user string, combined, raw map[stri
 		stored := combined[key]
 		derived := raw[key]
 		if stored < derived {
-			return nil, &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "hourly_activations", Key: key, Stored: int64(stored), Derived: int64(derived)}
+			e := &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "hourly_activations", Key: key, Stored: int64(stored), Derived: int64(derived)}
+			*warnings = append(*warnings, e.Error()+"; using raw events for this aggregate instead of clamping")
+			continue
 		}
 		if stored > derived {
 			base[key] = stored - derived
@@ -766,7 +794,7 @@ func computeHourBaselines(platform, channel, user string, combined, raw map[stri
 	return base, nil
 }
 
-func computeDayBaselines(platform, channel, user string, combined, raw, hourBase map[string]int) (map[string]int, error) {
+func computeDayBaselines(platform, channel, user string, combined, raw, hourBase map[string]int, warnings *[]string) (map[string]int, error) {
 	hourByDay := make(map[string]int)
 	for key, count := range hourBase {
 		if len(key) < 10 {
@@ -789,7 +817,9 @@ func computeDayBaselines(platform, channel, user string, combined, raw, hourBase
 		stored := combined[key]
 		derived := raw[key] + hourByDay[key]
 		if stored < derived {
-			return nil, &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "daily_activations", Key: key, Stored: int64(stored), Derived: int64(derived)}
+			e := &BertDiffError{Platform: platform, Channel: channel, User: user, Field: "daily_activations", Key: key, Stored: int64(stored), Derived: int64(derived)}
+			*warnings = append(*warnings, e.Error()+"; using raw events for this aggregate instead of clamping")
+			continue
 		}
 		if stored > derived {
 			base[key] = stored - derived

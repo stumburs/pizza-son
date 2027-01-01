@@ -120,23 +120,26 @@ func importStreamsFile(ctx context.Context, db *storage.DB, dataDir string, opts
 		channelStored[name] = stats.Seconds
 		derived := historySeconds[name]
 		if stats.Seconds < derived {
-			err := fmt.Errorf("irreconcilable stream aggregate for channel %q: stored seconds=%d, derived from history=%d (negative difference)", name, stats.Seconds, derived)
-			fs.Status = "error"
-			fs.Message = err.Error()
-			return fs, err
-		}
-		if stats.Seconds > derived {
+			fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+				"irreconcilable stream aggregate for channel %q: stored seconds=%d, derived from history=%d (negative difference); using stream history instead of clamping",
+				name, stats.Seconds, derived))
+		} else if stats.Seconds > derived {
 			baselines = append(baselines, storage.StreamBaselineState{
 				Platform: "twitch", Channel: name, Seconds: stats.Seconds - derived,
 			})
 		}
 	}
-	for channel, derived := range historySeconds {
+	historyChannels := make([]string, 0, len(historySeconds))
+	for channel := range historySeconds {
+		historyChannels = append(historyChannels, channel)
+	}
+	sort.Strings(historyChannels)
+	for _, channel := range historyChannels {
+		derived := historySeconds[channel]
 		if _, ok := channelStored[channel]; !ok && derived > 0 {
-			err := fmt.Errorf("irreconcilable stream aggregate for channel %q: stored seconds=0, derived from history=%d (negative difference)", channel, derived)
-			fs.Status = "error"
-			fs.Message = err.Error()
-			return fs, err
+			fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+				"irreconcilable stream aggregate for channel %q: stored seconds=0, derived from history=%d (negative difference); using stream history instead of clamping",
+				channel, derived))
 		}
 	}
 
@@ -224,6 +227,9 @@ func importStreamsFile(ctx context.Context, db *storage.DB, dataDir string, opts
 	sort.Strings(allChannels)
 	for _, name := range allChannels {
 		want := channelStored[name]
+		if historySeconds[name] > want {
+			want = historySeconds[name]
+		}
 		if gotByChannel[name] != want {
 			err := fmt.Errorf("verify %s channel %s: completed seconds got %d, want %d", relPath, name, gotByChannel[name], want)
 			fs.Status = "error"
@@ -270,8 +276,10 @@ type rawActivityAgg struct {
 	channelTotals map[string]map[string]int
 	channelHours  map[string]map[string]map[string]int
 	channelDays   map[string]map[string]map[string]int
+	legacyHours   map[string]map[string]map[string]map[string]int
 	usage         map[string]map[string]map[string]int
 	users         map[string]map[string]*rawActivityUser
+	zoneResolver  *legacyZoneResolver
 }
 
 func newRawActivityAgg() *rawActivityAgg {
@@ -279,8 +287,10 @@ func newRawActivityAgg() *rawActivityAgg {
 		channelTotals: make(map[string]map[string]int),
 		channelHours:  make(map[string]map[string]map[string]int),
 		channelDays:   make(map[string]map[string]map[string]int),
+		legacyHours:   make(map[string]map[string]map[string]map[string]int),
 		usage:         make(map[string]map[string]map[string]int),
 		users:         make(map[string]map[string]*rawActivityUser),
+		zoneResolver:  newLegacyZoneResolver(),
 	}
 }
 
@@ -296,10 +306,14 @@ func (a *rawActivityAgg) add(ev legacyActivityEvent) error {
 		a.channelTotals[channel] = make(map[string]int)
 		a.channelHours[channel] = make(map[string]map[string]int)
 		a.channelDays[channel] = make(map[string]map[string]int)
+		a.legacyHours[channel] = make(map[string]map[string]map[string]int)
 		a.usage[channel] = make(map[string]map[string]int)
 		a.users[channel] = make(map[string]*rawActivityUser)
 	}
 	a.channelTotals[channel][ev.Kind]++
+	if a.zoneResolver != nil {
+		a.zoneResolver.add(ev.Timestamp)
+	}
 
 	local := ev.Timestamp.In(time.Local)
 	hourKey := local.Format("2006-01-02 15:00")
@@ -312,6 +326,14 @@ func (a *rawActivityAgg) add(ev legacyActivityEvent) error {
 	}
 	a.channelHours[channel][ev.Kind][hourKey]++
 	a.channelDays[channel][ev.Kind][dayKey]++
+	if a.legacyHours[channel][ev.Kind] == nil {
+		a.legacyHours[channel][ev.Kind] = make(map[string]map[string]int)
+	}
+	legacyHour := legacyHourKey(ev.Timestamp)
+	if a.legacyHours[channel][ev.Kind][legacyHour] == nil {
+		a.legacyHours[channel][ev.Kind][legacyHour] = make(map[string]int)
+	}
+	a.legacyHours[channel][ev.Kind][legacyHour][hourKey]++
 
 	if (ev.Kind == "command" || ev.Kind == "listener") && ev.Target != "" {
 		if a.usage[channel][ev.Kind] == nil {
@@ -539,6 +561,22 @@ func importActivity(ctx context.Context, db *storage.DB, dataDir string, opts Op
 		eventSummaries = append(eventSummaries, fs)
 	}
 
+	if rawAgg.zoneResolver != nil {
+		if legacyStats != nil {
+			for _, ch := range legacyStats.Channels {
+				if ch == nil {
+					continue
+				}
+				for _, user := range ch.Users {
+					if user != nil {
+						rawAgg.zoneResolver.add(user.FirstSeen)
+						rawAgg.zoneResolver.add(user.LastSeen)
+					}
+				}
+			}
+		}
+		rawAgg.zoneResolver.finalize()
+	}
 	if legacyStats != nil {
 		statsFS.Status = "ok"
 		statsFS.Message = ""
@@ -572,9 +610,21 @@ func importActivityBaselines(ctx context.Context, db *storage.DB, raw *rawActivi
 	}
 	sort.Strings(channelNames)
 
+	legacyChannels := make(map[string]struct{}, len(channelNames))
+	for _, rawChannel := range channelNames {
+		legacyChannels[strings.ToLower(rawChannel)] = struct{}{}
+	}
+	for rawChannel := range raw.channelTotals {
+		if _, ok := legacyChannels[strings.ToLower(rawChannel)]; !ok {
+			fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+				"irreconcilable activity aggregate for channel %q: raw events exist but stored aggregates are missing; keeping raw events",
+				rawChannel))
+		}
+	}
 	for _, rawChannel := range channelNames {
 		channel := strings.ToLower(rawChannel)
 		ch := legacy.Channels[rawChannel]
+		warningsBeforeChannel := len(fs.Warnings)
 		platform := ch.Platform
 		if platform == "" {
 			platform = storage.PlatformForChannel(channel)
@@ -596,16 +646,43 @@ func importActivityBaselines(ctx context.Context, db *storage.DB, raw *rawActivi
 		hourByDay := make(map[string]map[string]int)
 		for _, spec := range specs {
 			rawTotal := raw.channelTotals[channel][spec.kind]
-			if spec.metric.Total < rawTotal {
-				return fmt.Errorf("irreconcilable activity aggregate for channel %q %s total: stored=%d, derived from events=%d (negative difference)", channel, spec.kind, spec.metric.Total, rawTotal)
+			baselineTotal := spec.metric.Total - rawTotal
+			if baselineTotal < 0 {
+				fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+					"irreconcilable activity aggregate for channel %q %s total: stored=%d, derived from events=%d (negative difference); using events instead of clamping",
+					channel, spec.kind, spec.metric.Total, rawTotal))
+				baselineTotal = 0
 			}
 			input.Totals = append(input.Totals, storage.ActivityBaselineTotal{
-				Kind: spec.kind, Activations: spec.metric.Total - rawTotal,
+				Kind: spec.kind, Activations: baselineTotal,
 			})
+
+			scope := fmt.Sprintf("activity aggregate for channel %q %s", channel, spec.kind)
+			rawHourDist := raw.legacyHours[channel][spec.kind]
+			convertedHourly, err := convertLegacyHourlyMap(spec.metric.Hourly, rawHourDist, raw.zoneResolver, scope, &fs.Warnings)
+			if err != nil {
+				return err
+			}
+			convertedDaily, err := convertLegacyDailyMap(
+				spec.metric.Daily, spec.metric.Hourly, convertedHourly, rawHourDist, raw.zoneResolver, scope, &fs.Warnings)
+			if err != nil {
+				return err
+			}
+			switch spec.kind {
+			case "message":
+				ch.Messages.Hourly = convertedHourly
+				ch.Messages.Daily = convertedDaily
+			case "command":
+				ch.Commands.Hourly = convertedHourly
+				ch.Commands.Daily = convertedDaily
+			case "listener":
+				ch.Listeners.Hourly = convertedHourly
+				ch.Listeners.Daily = convertedDaily
+			}
 
 			rawHours := raw.channelHours[channel][spec.kind]
 			hourKeys := make(map[string]struct{})
-			for key := range spec.metric.Hourly {
+			for key := range convertedHourly {
 				hourKeys[key] = struct{}{}
 			}
 			for key := range rawHours {
@@ -620,10 +697,12 @@ func importActivityBaselines(ctx context.Context, db *storage.DB, raw *rawActivi
 				hourByDay[spec.kind] = make(map[string]int)
 			}
 			for _, key := range hourKeysSorted {
-				stored := spec.metric.Hourly[key]
+				stored := convertedHourly[key]
 				derived := rawHours[key]
 				if stored < derived {
-					return fmt.Errorf("irreconcilable activity aggregate for channel %q %s hourly %q: stored=%d, derived from events=%d (negative difference)", channel, spec.kind, key, stored, derived)
+					fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+						"irreconcilable activity aggregate for channel %q %s hourly %q: stored=%d, derived from events=%d (negative difference); using events instead of clamping",
+						channel, spec.kind, key, stored, derived))
 				}
 				if stored > derived {
 					hourStart, err := parseActivityHourKey(key)
@@ -642,7 +721,7 @@ func importActivityBaselines(ctx context.Context, db *storage.DB, raw *rawActivi
 
 			rawDays := raw.channelDays[channel][spec.kind]
 			dayKeys := make(map[string]struct{})
-			for key := range spec.metric.Daily {
+			for key := range convertedDaily {
 				dayKeys[key] = struct{}{}
 			}
 			for key := range rawDays {
@@ -657,10 +736,12 @@ func importActivityBaselines(ctx context.Context, db *storage.DB, raw *rawActivi
 			}
 			sort.Strings(dayKeysSorted)
 			for _, key := range dayKeysSorted {
-				stored := spec.metric.Daily[key]
+				stored := convertedDaily[key]
 				derived := rawDays[key] + hourByDay[spec.kind][key]
 				if stored < derived {
-					return fmt.Errorf("irreconcilable activity aggregate for channel %q %s daily %q: stored=%d, derived from events/baseline=%d (negative difference)", channel, spec.kind, key, stored, derived)
+					fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+						"irreconcilable activity aggregate for channel %q %s daily %q: stored=%d, derived from events/baseline=%d (negative difference); using events instead of clamping",
+						channel, spec.kind, key, stored, derived))
 				}
 				if stored > derived {
 					input.Days = append(input.Days, storage.ActivityBaselineDay{
@@ -691,7 +772,9 @@ func importActivityBaselines(ctx context.Context, db *storage.DB, raw *rawActivi
 					stored := legacyUsage[key]
 					derived := rawUsage[key]
 					if stored < derived {
-						return fmt.Errorf("irreconcilable activity aggregate for channel %q %s usage %q: stored=%d, derived from events=%d (negative difference)", channel, spec.usageKind, key, stored, derived)
+						fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+							"irreconcilable activity aggregate for channel %q %s usage %q: stored=%d, derived from events=%d (negative difference); using events instead of clamping",
+							channel, spec.usageKind, key, stored, derived))
 					}
 					if stored > derived {
 						input.Usage = append(input.Usage, storage.ActivityBaselineUsageRow{
@@ -721,24 +804,44 @@ func importActivityBaselines(ctx context.Context, db *storage.DB, raw *rawActivi
 				rawCommands = rawUserStats.commands
 				rawListeners = rawUserStats.listenerActivations
 			}
-			if rawMessages > user.Messages || rawCommands > user.Commands || rawListeners > user.ListenerActivations {
-				return fmt.Errorf("irreconcilable activity aggregate for channel %q user %q: stored=%d/%d/%d, derived from events=%d/%d/%d (negative difference)",
-					channel, username, user.Messages, user.Commands, user.ListenerActivations, rawMessages, rawCommands, rawListeners)
+			baseMessages := user.Messages - rawMessages
+			baseCommands := user.Commands - rawCommands
+			baseListeners := user.ListenerActivations - rawListeners
+			if baseMessages < 0 || baseCommands < 0 || baseListeners < 0 {
+				fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+					"irreconcilable activity aggregate for channel %q user %q: stored=%d/%d/%d, derived from events=%d/%d/%d (negative difference); using events instead of clamping",
+					channel, username, user.Messages, user.Commands, user.ListenerActivations, rawMessages, rawCommands, rawListeners))
+				if baseMessages < 0 {
+					baseMessages = 0
+				}
+				if baseCommands < 0 {
+					baseCommands = 0
+				}
+				if baseListeners < 0 {
+					baseListeners = 0
+				}
 			}
 			first := timeNsPtr(user.FirstSeen)
 			last := timeNsPtr(user.LastSeen)
 			input.Users = append(input.Users, storage.ActivityBaselineUserRow{
 				Username:            username,
-				Messages:            user.Messages - rawMessages,
-				Commands:            user.Commands - rawCommands,
-				ListenerActivations: user.ListenerActivations - rawListeners,
+				Messages:            baseMessages,
+				Commands:            baseCommands,
+				ListenerActivations: baseListeners,
 				FirstSeenNs:         first,
 				LastSeenNs:          last,
 			})
 		}
+		rawUserNames := make([]string, 0, len(raw.users[channel]))
 		for username := range raw.users[channel] {
+			rawUserNames = append(rawUserNames, username)
+		}
+		sort.Strings(rawUserNames)
+		for _, username := range rawUserNames {
 			if _, ok := legacyUsers[username]; !ok {
-				return fmt.Errorf("irreconcilable activity aggregate for channel %q: raw events contain user %q missing from stored aggregates", channel, username)
+				fs.Warnings = append(fs.Warnings, fmt.Sprintf(
+					"irreconcilable activity aggregate for channel %q: raw events contain user %q missing from stored aggregates; keeping raw events",
+					channel, username))
 			}
 		}
 
@@ -752,8 +855,10 @@ func importActivityBaselines(ctx context.Context, db *storage.DB, raw *rawActivi
 		if !ok {
 			return fmt.Errorf("verify activity channel %q: missing after import", channel)
 		}
-		if err := verifyActivitySnapshot(snapshot, ch); err != nil {
-			return fmt.Errorf("verify activity channel %q: %w", channel, err)
+		if len(fs.Warnings) == warningsBeforeChannel {
+			if err := verifyActivitySnapshot(snapshot, ch); err != nil {
+				return fmt.Errorf("verify activity channel %q: %w", channel, err)
+			}
 		}
 
 		read := ch.Messages.Total + ch.Commands.Total + ch.Listeners.Total
