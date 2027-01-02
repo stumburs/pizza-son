@@ -83,3 +83,67 @@ func TestQuoteServiceUsesRepository(t *testing.T) {
 		t.Errorf("repo rows = %d, %v", len(rows), err)
 	}
 }
+
+func TestQuoteServiceManagement(t *testing.T) {
+	db := openStep3DB(t)
+	if err := db.ReplaceChannelQuotes(context.Background(), "twitch", "alpha", []storage.QuoteRow{
+		{Text: "first", AddedBy: "alice", CreatedAt: "2026-03-01"},
+		{Text: "second", AddedBy: "bob", CreatedAt: "2026-03-02"},
+		{Text: "third", AddedBy: "carol", CreatedAt: "2026-03-03"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	NewQuoteService(db)
+	quotes := QuoteServiceInstance
+
+	number, err := quotes.AddDetailed("alpha", "fourth", "dave", "2026-03-04")
+	if err != nil || number != 4 {
+		t.Fatalf("add = %d, %v; want 4", number, err)
+	}
+	updated, err := quotes.UpdateQuote("alpha", 2, "second edited", "bobby", "2026-03-20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Text != "second edited" || updated.AddedBy != "bobby" || updated.CreatedAt != "2026-03-20" {
+		t.Errorf("updated = %+v", updated)
+	}
+
+	reordered, err := quotes.ReorderQuotes("alpha", []int{3, 1, 4, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTexts := []string{"third", "first", "fourth", "second edited"}
+	if len(reordered) != len(wantTexts) {
+		t.Fatalf("reordered len = %d, want %d", len(reordered), len(wantTexts))
+	}
+	for i, want := range wantTexts {
+		if reordered[i].Text != want {
+			t.Errorf("reordered[%d] = %q, want %q", i, reordered[i].Text, want)
+		}
+	}
+
+	if _, err := quotes.ReorderQuotes("alpha", []int{1, 1, 2, 3}); err == nil {
+		t.Error("duplicate reorder numbers should fail")
+	}
+	if _, err := quotes.UpdateQuote("alpha", 99, "x", "x", "x"); err == nil {
+		t.Error("update of missing quote should fail")
+	}
+
+	remaining, err := quotes.DeleteQuote("alpha", 1)
+	if err != nil || remaining != 3 {
+		t.Fatalf("delete = %d, %v; want 3 remaining", remaining, err)
+	}
+	rows, err := db.ListQuotes(context.Background(), "twitch", "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAfterDelete := []string{"first", "fourth", "second edited"}
+	if len(rows) != len(wantAfterDelete) {
+		t.Fatalf("rows = %d, want %d", len(rows), len(wantAfterDelete))
+	}
+	for i, want := range wantAfterDelete {
+		if rows[i].Position != i+1 || rows[i].Text != want {
+			t.Errorf("rows[%d] = pos %d text %q, want pos %d text %q", i, rows[i].Position, rows[i].Text, i+1, want)
+		}
+	}
+}

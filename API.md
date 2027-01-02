@@ -445,6 +445,51 @@ Protected commands/listeners are skipped when disabling. On success returns:
 
 Also sends a chat announcement through the Twitch bot when anything changed.
 
+### Quote management (auth)
+
+All quote endpoints require a session and a `channel` from the session's
+manageable channels. Quote numbers are 1-based and follow the channel's current
+quote order; deleting or reordering renumbers the remaining quotes.
+
+#### `GET /api/panel/quotes?channel=<channel>`
+
+Returns:
+
+```json
+{
+  "channel": "alpha",
+  "count": 3,
+  "quotes": [
+    { "number": 1, "text": "...", "added_by": "...", "created_at": "2026-01-01" }
+  ]
+}
+```
+
+#### `POST /api/panel/quotes/add`
+
+Body `{ "channel": "...", "text": "...", "added_by": "...", "created_at": "2026-01-01" }`.
+`text` is required; `added_by` may be empty; `created_at` defaults to today.
+Appends the quote and returns the created item with its `number`.
+
+#### `POST /api/panel/quotes/update`
+
+Body `{ "channel": "...", "number": 1, "text": "...", "added_by": "...", "created_at": "..." }`.
+`text`, `added_by`, and `created_at` are optional; omitted fields keep their
+current values. Returns the updated item. `400` if the number does not exist or
+text is empty when supplied.
+
+#### `POST /api/panel/quotes/delete`
+
+Body `{ "channel": "...", "number": 1 }`. Returns
+`{ "removed": 1, "remaining": <count> }`. `400` if the number does not exist.
+
+#### `POST /api/panel/quotes/reorder`
+
+Body `{ "channel": "...", "order": [3, 1, 2] }`. `order` must contain every
+current quote number exactly once, listed in the desired new order. Returns the
+updated quotes collection in the same shape as `GET /api/panel/quotes`. `400`
+for missing, duplicate, or invalid numbers.
+
 ### `GET /api/panel/bert/overview?channel=<channel>` (auth)
 
 ```jsonc

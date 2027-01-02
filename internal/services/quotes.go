@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"math/rand/v2"
 	"pizza-son/internal/storage"
@@ -20,6 +21,7 @@ type QuoteRepository interface {
 	ListQuotes(ctx context.Context, platform, channel string) ([]storage.QuoteRow, error)
 	ListAllQuotes(ctx context.Context) ([]storage.AllQuoteRow, error)
 	AddQuote(ctx context.Context, platform, channel, text, addedBy, createdAt string) (int, error)
+	ReplaceChannelQuotes(ctx context.Context, platform, channel string, quotes []storage.QuoteRow) error
 }
 
 type QuoteService struct {
@@ -46,27 +48,62 @@ func NewQuoteService(repos ...QuoteRepository) {
 	}
 }
 
-func (s *QuoteService) loadQuotes(channel string) []Quote {
+func (s *QuoteService) loadQuotesWithError(channel string) ([]Quote, error) {
 	if s.repo != nil {
 		rows, err := s.repo.ListQuotes(context.Background(), storage.PlatformForChannel(channel), channel)
 		if err != nil {
-			log.Printf("[Quotes] Failed to load quotes for %s: %v", channel, err)
-			return []Quote{}
+			return nil, fmt.Errorf("load quotes: %w", err)
 		}
 		quotes := make([]Quote, 0, len(rows))
 		for _, row := range rows {
 			quotes = append(quotes, Quote{Text: row.Text, AddedBy: row.AddedBy, CreatedAt: row.CreatedAt})
 		}
-		return quotes
+		return quotes, nil
 	}
 	if q, ok := s.quotes[channel]; ok {
-		return q
+		return append([]Quote{}, q...), nil
 	}
-	s.quotes[channel] = []Quote{}
-	return s.quotes[channel]
+	return []Quote{}, nil
 }
 
-func (s *QuoteService) Add(channel, text, addedBy string) int {
+func (s *QuoteService) loadQuotes(channel string) []Quote {
+	quotes, err := s.loadQuotesWithError(channel)
+	if err != nil {
+		log.Printf("[Quotes] Failed to load quotes for %s: %v", channel, err)
+		return []Quote{}
+	}
+	return quotes
+}
+
+func (s *QuoteService) replaceQuotes(channel string, quotes []Quote) error {
+	if s.repo != nil {
+		rows := make([]storage.QuoteRow, 0, len(quotes))
+		for i, quote := range quotes {
+			rows = append(rows, storage.QuoteRow{
+				Position:  i + 1,
+				Text:      quote.Text,
+				AddedBy:   quote.AddedBy,
+				CreatedAt: quote.CreatedAt,
+			})
+		}
+		if err := s.repo.ReplaceChannelQuotes(context.Background(), storage.PlatformForChannel(channel), channel, rows); err != nil {
+			return fmt.Errorf("save quotes: %w", err)
+		}
+		return nil
+	}
+	s.quotes[channel] = append([]Quote{}, quotes...)
+	return nil
+}
+
+// Quotes returns all quotes for a channel in their current order.
+func (s *QuoteService) Quotes(channel string) ([]Quote, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadQuotesWithError(channel)
+}
+
+// AddDetailed appends a quote with an explicit date and returns its number.
+func (s *QuoteService) AddDetailed(channel, text, addedBy, createdAt string) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -77,22 +114,100 @@ func (s *QuoteService) Add(channel, text, addedBy string) int {
 			channel,
 			text,
 			addedBy,
-			time.Now().Format("2006-01-02"),
+			createdAt,
 		)
 		if err != nil {
-			log.Printf("[Quotes] Failed to save quotes for %s: %v", channel, err)
-			return 0
+			return 0, fmt.Errorf("save quote: %w", err)
 		}
-		return number
+		return number, nil
 	}
 
 	quotes := s.loadQuotes(channel)
 	s.quotes[channel] = append(quotes, Quote{
 		Text:      text,
 		AddedBy:   addedBy,
-		CreatedAt: time.Now().Format("2006-01-02"),
+		CreatedAt: createdAt,
 	})
-	return len(s.quotes[channel])
+	return len(s.quotes[channel]), nil
+}
+
+func (s *QuoteService) Add(channel, text, addedBy string) int {
+	number, err := s.AddDetailed(channel, text, addedBy, time.Now().Format("2006-01-02"))
+	if err != nil {
+		log.Printf("[Quotes] Failed to save quotes for %s: %v", channel, err)
+		return 0
+	}
+	return number
+}
+
+// UpdateQuote replaces the editable fields of quote number and returns it.
+func (s *QuoteService) UpdateQuote(channel string, number int, text, addedBy, createdAt string) (Quote, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	quotes, err := s.loadQuotesWithError(channel)
+	if err != nil {
+		return Quote{}, err
+	}
+	if number < 1 || number > len(quotes) {
+		return Quote{}, fmt.Errorf("quote %d not found", number)
+	}
+	updated := Quote{Text: text, AddedBy: addedBy, CreatedAt: createdAt}
+	quotes[number-1] = updated
+	if err := s.replaceQuotes(channel, quotes); err != nil {
+		return Quote{}, err
+	}
+	return updated, nil
+}
+
+// DeleteQuote removes quote number and returns the remaining count.
+func (s *QuoteService) DeleteQuote(channel string, number int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	quotes, err := s.loadQuotesWithError(channel)
+	if err != nil {
+		return 0, err
+	}
+	if number < 1 || number > len(quotes) {
+		return 0, fmt.Errorf("quote %d not found", number)
+	}
+	quotes = append(quotes[:number-1], quotes[number:]...)
+	if err := s.replaceQuotes(channel, quotes); err != nil {
+		return 0, err
+	}
+	return len(quotes), nil
+}
+
+// ReorderQuotes applies a complete new order using the current 1-based quote
+// numbers. order must contain every current quote number exactly once.
+func (s *QuoteService) ReorderQuotes(channel string, order []int) ([]Quote, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	quotes, err := s.loadQuotesWithError(channel)
+	if err != nil {
+		return nil, err
+	}
+	if len(order) != len(quotes) {
+		return nil, fmt.Errorf("order must contain all %d quote numbers", len(quotes))
+	}
+	seen := make([]bool, len(quotes)+1)
+	reordered := make([]Quote, 0, len(quotes))
+	for _, number := range order {
+		if number < 1 || number > len(quotes) {
+			return nil, fmt.Errorf("invalid quote number %d", number)
+		}
+		if seen[number] {
+			return nil, fmt.Errorf("duplicate quote number %d", number)
+		}
+		seen[number] = true
+		reordered = append(reordered, quotes[number-1])
+	}
+	if err := s.replaceQuotes(channel, reordered); err != nil {
+		return nil, err
+	}
+	return reordered, nil
 }
 
 func (s *QuoteService) Random(channel string) (Quote, int, bool) {
