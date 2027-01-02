@@ -607,8 +607,12 @@ func (db *DB) replaceBertChannel(ctx context.Context, platform, channel string, 
 		return warnings, err
 	}
 	for day, count := range channelDayBase {
+		dayStart, err := parseLocalDayKey(day)
+		if err != nil {
+			return warnings, err
+		}
 		if err := q.InsertBertBaselineChannelDay(ctx, InsertBertBaselineChannelDayParams{
-			Platform: platform, Channel: channel, LocalDay: day, Count: int64(count),
+			Platform: platform, Channel: channel, DayStartS: dayStart, Count: int64(count),
 		}); err != nil {
 			return warnings, err
 		}
@@ -644,8 +648,12 @@ func (db *DB) replaceBertChannel(ctx context.Context, platform, channel string, 
 			return warnings, err
 		}
 		for day, count := range userDayBase {
+			dayStart, err := parseLocalDayKey(day)
+			if err != nil {
+				return warnings, err
+			}
 			if err := q.InsertBertBaselineUserDay(ctx, InsertBertBaselineUserDayParams{
-				Platform: platform, Channel: channel, Username: user, LocalDay: day, Count: int64(count),
+				Platform: platform, Channel: channel, Username: user, DayStartS: dayStart, Count: int64(count),
 			}); err != nil {
 				return warnings, err
 			}
@@ -835,6 +843,17 @@ func parseLocalHourKey(key string) (int64, error) {
 	t, err := time.ParseInLocation(localHourFormat, key, time.Local)
 	if err != nil {
 		return 0, fmt.Errorf("invalid bert hour key %q: %w", key, err)
+	}
+	return t.Unix(), nil
+}
+
+func parseLocalDayKey(key string) (int64, error) {
+	if key == "" {
+		return 0, errors.New("empty local day key")
+	}
+	t, err := time.ParseInLocation(localDayFormat, key, time.Local)
+	if err != nil {
+		return 0, fmt.Errorf("invalid local day key %q: %w", key, err)
 	}
 	return t.Unix(), nil
 }

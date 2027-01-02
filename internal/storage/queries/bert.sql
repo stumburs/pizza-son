@@ -217,7 +217,8 @@ FROM (
       AND bert_activations.channel = sqlc.arg(channel)
     GROUP BY key
     UNION ALL
-    SELECT bert_baseline_channel_days.local_day AS key, bert_baseline_channel_days.count AS count
+    SELECT pizza_local_day_s(bert_baseline_channel_days.day_start_s) AS key,
+           bert_baseline_channel_days.count AS count
     FROM bert_baseline_channel_days
     WHERE bert_baseline_channel_days.platform = sqlc.arg(platform)
       AND bert_baseline_channel_days.channel = sqlc.arg(channel)
@@ -268,7 +269,7 @@ FROM (
     UNION ALL
     SELECT
         bert_baseline_user_days.username AS username,
-        bert_baseline_user_days.local_day AS key,
+        pizza_local_day_s(bert_baseline_user_days.day_start_s) AS key,
         bert_baseline_user_days.count AS count
     FROM bert_baseline_user_days
     WHERE bert_baseline_user_days.platform = sqlc.arg(platform)
@@ -339,14 +340,14 @@ VALUES (
 );
 
 -- name: InsertBertBaselineChannelDay :exec
-INSERT INTO bert_baseline_channel_days (platform, channel, local_day, count)
-VALUES (sqlc.arg(platform), sqlc.arg(channel), sqlc.arg(local_day), sqlc.arg(count));
+INSERT INTO bert_baseline_channel_days (platform, channel, day_start_s, count)
+VALUES (sqlc.arg(platform), sqlc.arg(channel), sqlc.arg(day_start_s), sqlc.arg(count));
 
 -- name: InsertBertBaselineUserDay :exec
-INSERT INTO bert_baseline_user_days (platform, channel, username, local_day, count)
+INSERT INTO bert_baseline_user_days (platform, channel, username, day_start_s, count)
 VALUES (
     sqlc.arg(platform), sqlc.arg(channel), sqlc.arg(username),
-    sqlc.arg(local_day), sqlc.arg(count)
+    sqlc.arg(day_start_s), sqlc.arg(count)
 );
 
 -- name: DeleteBertBaselines :exec

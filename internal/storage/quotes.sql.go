@@ -85,7 +85,7 @@ func (q *Queries) InsertEmote(ctx context.Context, arg InsertEmoteParams) error 
 }
 
 const insertQuote = `-- name: InsertQuote :exec
-INSERT INTO quotes (platform, channel, position, text, added_by, created_at)
+INSERT INTO quotes (platform, channel, position, text, added_by, created_at_s)
 VALUES (
     ?1, ?2, ?3,
     ?4, ?5, ?6
@@ -93,12 +93,12 @@ VALUES (
 `
 
 type InsertQuoteParams struct {
-	Platform  string
-	Channel   string
-	Position  int64
-	Text      string
-	AddedBy   string
-	CreatedAt string
+	Platform   string
+	Channel    string
+	Position   int64
+	Text       string
+	AddedBy    string
+	CreatedAtS int64
 }
 
 func (q *Queries) InsertQuote(ctx context.Context, arg InsertQuoteParams) error {
@@ -108,7 +108,7 @@ func (q *Queries) InsertQuote(ctx context.Context, arg InsertQuoteParams) error 
 		arg.Position,
 		arg.Text,
 		arg.AddedBy,
-		arg.CreatedAt,
+		arg.CreatedAtS,
 	)
 	return err
 }
@@ -157,18 +157,18 @@ func (q *Queries) ListAllEmotes(ctx context.Context) ([]ListAllEmotesRow, error)
 }
 
 const listAllQuotes = `-- name: ListAllQuotes :many
-SELECT platform, channel, position, text, added_by, created_at
+SELECT platform, channel, position, text, added_by, created_at_s
 FROM quotes
 ORDER BY platform, channel, position
 `
 
 type ListAllQuotesRow struct {
-	Platform  string
-	Channel   string
-	Position  int64
-	Text      string
-	AddedBy   string
-	CreatedAt string
+	Platform   string
+	Channel    string
+	Position   int64
+	Text       string
+	AddedBy    string
+	CreatedAtS int64
 }
 
 func (q *Queries) ListAllQuotes(ctx context.Context) ([]ListAllQuotesRow, error) {
@@ -186,7 +186,7 @@ func (q *Queries) ListAllQuotes(ctx context.Context) ([]ListAllQuotesRow, error)
 			&i.Position,
 			&i.Text,
 			&i.AddedBy,
-			&i.CreatedAt,
+			&i.CreatedAtS,
 		); err != nil {
 			return nil, err
 		}
@@ -243,7 +243,7 @@ func (q *Queries) ListChannelEmotes(ctx context.Context, arg ListChannelEmotesPa
 }
 
 const listQuotes = `-- name: ListQuotes :many
-SELECT position, text, added_by, created_at
+SELECT position, text, added_by, created_at_s
 FROM quotes
 WHERE quotes.platform = ?1 AND quotes.channel = ?2
 ORDER BY position
@@ -255,10 +255,10 @@ type ListQuotesParams struct {
 }
 
 type ListQuotesRow struct {
-	Position  int64
-	Text      string
-	AddedBy   string
-	CreatedAt string
+	Position   int64
+	Text       string
+	AddedBy    string
+	CreatedAtS int64
 }
 
 func (q *Queries) ListQuotes(ctx context.Context, arg ListQuotesParams) ([]ListQuotesRow, error) {
@@ -274,7 +274,7 @@ func (q *Queries) ListQuotes(ctx context.Context, arg ListQuotesParams) ([]ListQ
 			&i.Position,
 			&i.Text,
 			&i.AddedBy,
-			&i.CreatedAt,
+			&i.CreatedAtS,
 		); err != nil {
 			return nil, err
 		}

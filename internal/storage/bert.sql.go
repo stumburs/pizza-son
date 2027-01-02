@@ -320,22 +320,22 @@ func (q *Queries) InsertBertActivation(ctx context.Context, arg InsertBertActiva
 }
 
 const insertBertBaselineChannelDay = `-- name: InsertBertBaselineChannelDay :exec
-INSERT INTO bert_baseline_channel_days (platform, channel, local_day, count)
+INSERT INTO bert_baseline_channel_days (platform, channel, day_start_s, count)
 VALUES (?1, ?2, ?3, ?4)
 `
 
 type InsertBertBaselineChannelDayParams struct {
-	Platform string
-	Channel  string
-	LocalDay string
-	Count    int64
+	Platform  string
+	Channel   string
+	DayStartS int64
+	Count     int64
 }
 
 func (q *Queries) InsertBertBaselineChannelDay(ctx context.Context, arg InsertBertBaselineChannelDayParams) error {
 	_, err := q.db.ExecContext(ctx, insertBertBaselineChannelDay,
 		arg.Platform,
 		arg.Channel,
-		arg.LocalDay,
+		arg.DayStartS,
 		arg.Count,
 	)
 	return err
@@ -406,7 +406,7 @@ func (q *Queries) InsertBertBaselineUserBert(ctx context.Context, arg InsertBert
 }
 
 const insertBertBaselineUserDay = `-- name: InsertBertBaselineUserDay :exec
-INSERT INTO bert_baseline_user_days (platform, channel, username, local_day, count)
+INSERT INTO bert_baseline_user_days (platform, channel, username, day_start_s, count)
 VALUES (
     ?1, ?2, ?3,
     ?4, ?5
@@ -414,11 +414,11 @@ VALUES (
 `
 
 type InsertBertBaselineUserDayParams struct {
-	Platform string
-	Channel  string
-	Username string
-	LocalDay string
-	Count    int64
+	Platform  string
+	Channel   string
+	Username  string
+	DayStartS int64
+	Count     int64
 }
 
 func (q *Queries) InsertBertBaselineUserDay(ctx context.Context, arg InsertBertBaselineUserDayParams) error {
@@ -426,7 +426,7 @@ func (q *Queries) InsertBertBaselineUserDay(ctx context.Context, arg InsertBertB
 		arg.Platform,
 		arg.Channel,
 		arg.Username,
-		arg.LocalDay,
+		arg.DayStartS,
 		arg.Count,
 	)
 	return err
@@ -636,7 +636,8 @@ FROM (
       AND bert_activations.channel = ?2
     GROUP BY key
     UNION ALL
-    SELECT bert_baseline_channel_days.local_day AS key, bert_baseline_channel_days.count AS count
+    SELECT pizza_local_day_s(bert_baseline_channel_days.day_start_s) AS key,
+           bert_baseline_channel_days.count AS count
     FROM bert_baseline_channel_days
     WHERE bert_baseline_channel_days.platform = ?1
       AND bert_baseline_channel_days.channel = ?2
@@ -870,7 +871,7 @@ FROM (
     UNION ALL
     SELECT
         bert_baseline_user_days.username AS username,
-        bert_baseline_user_days.local_day AS key,
+        pizza_local_day_s(bert_baseline_user_days.day_start_s) AS key,
         bert_baseline_user_days.count AS count
     FROM bert_baseline_user_days
     WHERE bert_baseline_user_days.platform = ?1

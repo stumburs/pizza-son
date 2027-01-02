@@ -43,7 +43,7 @@ func (db *DB) ListQuotes(ctx context.Context, platform, channel string) ([]Quote
 			Position:  int(row.Position),
 			Text:      row.Text,
 			AddedBy:   row.AddedBy,
-			CreatedAt: row.CreatedAt,
+			CreatedAt: unixToDateTextUTC(row.CreatedAtS),
 		})
 	}
 	return out, nil
@@ -62,7 +62,7 @@ func (db *DB) ListAllQuotes(ctx context.Context) ([]AllQuoteRow, error) {
 			Position:  int(row.Position),
 			Text:      row.Text,
 			AddedBy:   row.AddedBy,
-			CreatedAt: row.CreatedAt,
+			CreatedAt: unixToDateTextUTC(row.CreatedAtS),
 		})
 	}
 	return out, nil
@@ -82,7 +82,7 @@ func (db *DB) AddQuote(ctx context.Context, platform, channel, text, addedBy, cr
 	next := int(maxPos) + 1
 	if err := q.InsertQuote(ctx, InsertQuoteParams{
 		Platform: platform, Channel: channel, Position: int64(next),
-		Text: text, AddedBy: addedBy, CreatedAt: createdAt,
+		Text: text, AddedBy: addedBy, CreatedAtS: dateTextToUnixUTC(createdAt),
 	}); err != nil {
 		return 0, err
 	}
@@ -105,7 +105,7 @@ func (db *DB) ReplaceChannelQuotes(ctx context.Context, platform, channel string
 	for i, quote := range quotes {
 		if err := q.InsertQuote(ctx, InsertQuoteParams{
 			Platform: platform, Channel: channel, Position: int64(i + 1),
-			Text: quote.Text, AddedBy: quote.AddedBy, CreatedAt: quote.CreatedAt,
+			Text: quote.Text, AddedBy: quote.AddedBy, CreatedAtS: dateTextToUnixUTC(quote.CreatedAt),
 		}); err != nil {
 			return err
 		}

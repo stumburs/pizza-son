@@ -283,7 +283,7 @@ func (q *Queries) InsertSignup(ctx context.Context, arg InsertSignupParams) erro
 }
 
 const insertTMKnowledge = `-- name: InsertTMKnowledge :exec
-INSERT INTO tm_knowledge (platform, channel, position, content, added_by, added_at_date)
+INSERT INTO tm_knowledge (platform, channel, position, content, added_by, added_at_s)
 VALUES (
     ?1, ?2, ?3,
     ?4, ?5, ?6
@@ -291,12 +291,12 @@ VALUES (
 `
 
 type InsertTMKnowledgeParams struct {
-	Platform    string
-	Channel     string
-	Position    int64
-	Content     string
-	AddedBy     string
-	AddedAtDate string
+	Platform string
+	Channel  string
+	Position int64
+	Content  string
+	AddedBy  string
+	AddedAtS int64
 }
 
 func (q *Queries) InsertTMKnowledge(ctx context.Context, arg InsertTMKnowledgeParams) error {
@@ -306,7 +306,7 @@ func (q *Queries) InsertTMKnowledge(ctx context.Context, arg InsertTMKnowledgePa
 		arg.Position,
 		arg.Content,
 		arg.AddedBy,
-		arg.AddedAtDate,
+		arg.AddedAtS,
 	)
 	return err
 }
@@ -622,7 +622,7 @@ func (q *Queries) ListSignups(ctx context.Context) ([]Signup, error) {
 }
 
 const listTMKnowledge = `-- name: ListTMKnowledge :many
-SELECT position, content, added_by, added_at_date
+SELECT position, content, added_by, added_at_s
 FROM tm_knowledge
 WHERE tm_knowledge.platform = ?1
   AND tm_knowledge.channel = ?2
@@ -635,10 +635,10 @@ type ListTMKnowledgeParams struct {
 }
 
 type ListTMKnowledgeRow struct {
-	Position    int64
-	Content     string
-	AddedBy     string
-	AddedAtDate string
+	Position int64
+	Content  string
+	AddedBy  string
+	AddedAtS int64
 }
 
 // TM knowledge.
@@ -655,7 +655,7 @@ func (q *Queries) ListTMKnowledge(ctx context.Context, arg ListTMKnowledgeParams
 			&i.Position,
 			&i.Content,
 			&i.AddedBy,
-			&i.AddedAtDate,
+			&i.AddedAtS,
 		); err != nil {
 			return nil, err
 		}

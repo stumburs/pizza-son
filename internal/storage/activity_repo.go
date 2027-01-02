@@ -445,9 +445,13 @@ func (db *DB) ReplaceActivityChannelBaselines(ctx context.Context, input Activit
 		}
 	}
 	for _, row := range input.Days {
+		dayStart, err := parseLocalDayKey(row.LocalDay)
+		if err != nil {
+			return err
+		}
 		if err := q.InsertActivityBaselineChannelDay(ctx, InsertActivityBaselineChannelDayParams{
 			Platform: input.Platform, Channel: input.Channel,
-			Kind: row.Kind, LocalDay: row.LocalDay, Count: int64(row.Count),
+			Kind: row.Kind, DayStartS: dayStart, Count: int64(row.Count),
 		}); err != nil {
 			return err
 		}

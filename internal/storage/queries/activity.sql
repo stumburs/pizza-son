@@ -86,7 +86,7 @@ FROM (
     GROUP BY activity_events.kind, key
     UNION ALL
     SELECT activity_baseline_channel_days.kind AS kind,
-           activity_baseline_channel_days.local_day AS key,
+           pizza_local_day_s(activity_baseline_channel_days.day_start_s) AS key,
            activity_baseline_channel_days.count AS count
     FROM activity_baseline_channel_days
     WHERE lower(activity_baseline_channel_days.channel) = sqlc.arg(channel)
@@ -170,10 +170,10 @@ VALUES (
 );
 
 -- name: InsertActivityBaselineChannelDay :exec
-INSERT INTO activity_baseline_channel_days (platform, channel, kind, local_day, count)
+INSERT INTO activity_baseline_channel_days (platform, channel, kind, day_start_s, count)
 VALUES (
     sqlc.arg(platform), sqlc.arg(channel), sqlc.arg(kind),
-    sqlc.arg(local_day), sqlc.arg(count)
+    sqlc.arg(day_start_s), sqlc.arg(count)
 );
 
 -- name: InsertActivityBaselineUser :exec

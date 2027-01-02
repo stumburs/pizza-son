@@ -80,17 +80,17 @@ DELETE FROM signups;
 
 -- TM knowledge.
 -- name: ListTMKnowledge :many
-SELECT position, content, added_by, added_at_date
+SELECT position, content, added_by, added_at_s
 FROM tm_knowledge
 WHERE tm_knowledge.platform = sqlc.arg(platform)
   AND tm_knowledge.channel = sqlc.arg(channel)
 ORDER BY position;
 
 -- name: InsertTMKnowledge :exec
-INSERT INTO tm_knowledge (platform, channel, position, content, added_by, added_at_date)
+INSERT INTO tm_knowledge (platform, channel, position, content, added_by, added_at_s)
 VALUES (
     sqlc.arg(platform), sqlc.arg(channel), sqlc.arg(position),
-    sqlc.arg(content), sqlc.arg(added_by), sqlc.arg(added_at_date)
+    sqlc.arg(content), sqlc.arg(added_by), sqlc.arg(added_at_s)
 );
 
 -- name: DeleteAllTMKnowledge :exec

@@ -1,11 +1,11 @@
 -- name: ListQuotes :many
-SELECT position, text, added_by, created_at
+SELECT position, text, added_by, created_at_s
 FROM quotes
 WHERE quotes.platform = sqlc.arg(platform) AND quotes.channel = sqlc.arg(channel)
 ORDER BY position;
 
 -- name: ListAllQuotes :many
-SELECT platform, channel, position, text, added_by, created_at
+SELECT platform, channel, position, text, added_by, created_at_s
 FROM quotes
 ORDER BY platform, channel, position;
 
@@ -15,10 +15,10 @@ FROM quotes
 WHERE quotes.platform = sqlc.arg(platform) AND quotes.channel = sqlc.arg(channel);
 
 -- name: InsertQuote :exec
-INSERT INTO quotes (platform, channel, position, text, added_by, created_at)
+INSERT INTO quotes (platform, channel, position, text, added_by, created_at_s)
 VALUES (
     sqlc.arg(platform), sqlc.arg(channel), sqlc.arg(position),
-    sqlc.arg(text), sqlc.arg(added_by), sqlc.arg(created_at)
+    sqlc.arg(text), sqlc.arg(added_by), sqlc.arg(created_at_s)
 );
 
 -- name: DeleteChannelQuotes :exec

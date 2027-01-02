@@ -113,7 +113,7 @@ func (q *Queries) GetActivityChannelPlatform(ctx context.Context, channel string
 }
 
 const insertActivityBaselineChannelDay = `-- name: InsertActivityBaselineChannelDay :exec
-INSERT INTO activity_baseline_channel_days (platform, channel, kind, local_day, count)
+INSERT INTO activity_baseline_channel_days (platform, channel, kind, day_start_s, count)
 VALUES (
     ?1, ?2, ?3,
     ?4, ?5
@@ -121,11 +121,11 @@ VALUES (
 `
 
 type InsertActivityBaselineChannelDayParams struct {
-	Platform string
-	Channel  string
-	Kind     string
-	LocalDay string
-	Count    int64
+	Platform  string
+	Channel   string
+	Kind      string
+	DayStartS int64
+	Count     int64
 }
 
 func (q *Queries) InsertActivityBaselineChannelDay(ctx context.Context, arg InsertActivityBaselineChannelDayParams) error {
@@ -133,7 +133,7 @@ func (q *Queries) InsertActivityBaselineChannelDay(ctx context.Context, arg Inse
 		arg.Platform,
 		arg.Channel,
 		arg.Kind,
-		arg.LocalDay,
+		arg.DayStartS,
 		arg.Count,
 	)
 	return err
@@ -343,7 +343,7 @@ FROM (
     GROUP BY activity_events.kind, key
     UNION ALL
     SELECT activity_baseline_channel_days.kind AS kind,
-           activity_baseline_channel_days.local_day AS key,
+           pizza_local_day_s(activity_baseline_channel_days.day_start_s) AS key,
            activity_baseline_channel_days.count AS count
     FROM activity_baseline_channel_days
     WHERE lower(activity_baseline_channel_days.channel) = ?1

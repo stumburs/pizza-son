@@ -284,7 +284,7 @@ func (db *DB) LoadTMKnowledge(ctx context.Context, platform, channel string) ([]
 			Position:    int(row.Position),
 			Content:     row.Content,
 			AddedBy:     row.AddedBy,
-			AddedAtDate: row.AddedAtDate,
+			AddedAtDate: unixToLocalDay(row.AddedAtS),
 		})
 	}
 	return out, nil
@@ -303,7 +303,7 @@ func (db *DB) ReplaceTMKnowledge(ctx context.Context, platform, channel string, 
 	for i, row := range rows {
 		if err := q.InsertTMKnowledge(ctx, InsertTMKnowledgeParams{
 			Platform: platform, Channel: channel, Position: int64(i),
-			Content: row.Content, AddedBy: row.AddedBy, AddedAtDate: row.AddedAtDate,
+			Content: row.Content, AddedBy: row.AddedBy, AddedAtS: dateTextToUnixLocal(row.AddedAtDate),
 		}); err != nil {
 			return err
 		}

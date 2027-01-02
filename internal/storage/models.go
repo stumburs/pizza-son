@@ -9,11 +9,11 @@ import (
 )
 
 type ActivityBaselineChannelDay struct {
-	Platform string
-	Channel  string
-	Kind     string
-	LocalDay string
-	Count    int64
+	Platform  string
+	Channel   string
+	Kind      string
+	DayStartS int64
+	Count     int64
 }
 
 type ActivityBaselineChannelHour struct {
@@ -62,6 +62,25 @@ type ActivityEvent struct {
 	IsCommand   int64
 }
 
+type ActivityEventChannelTotal struct {
+	Platform string
+	Channel  string
+	Kind     string
+	Count    int64
+}
+
+type ActivityEventUsage struct {
+	Channel string
+	Kind    string
+	Target  string
+	Count   int64
+}
+
+type ActivityEventUser struct {
+	Channel  string
+	Username string
+}
+
 type BertActivation struct {
 	ID          int64
 	Platform    string
@@ -75,10 +94,10 @@ type BertActivation struct {
 }
 
 type BertBaselineChannelDay struct {
-	Platform string
-	Channel  string
-	LocalDay string
-	Count    int64
+	Platform  string
+	Channel   string
+	DayStartS int64
+	Count     int64
 }
 
 type BertBaselineChannelHour struct {
@@ -102,11 +121,11 @@ type BertBaselineUserBert struct {
 }
 
 type BertBaselineUserDay struct {
-	Platform string
-	Channel  string
-	Username string
-	LocalDay string
-	Count    int64
+	Platform  string
+	Channel   string
+	Username  string
+	DayStartS int64
+	Count     int64
 }
 
 type BertBaselineUserHour struct {
@@ -299,13 +318,13 @@ type PlaceUser struct {
 }
 
 type Quote struct {
-	ID        int64
-	Platform  string
-	Channel   string
-	Position  int64
-	Text      string
-	AddedBy   string
-	CreatedAt string
+	ID         int64
+	Platform   string
+	Channel    string
+	Position   int64
+	Text       string
+	AddedBy    string
+	CreatedAtS int64
 }
 
 type RandomMap struct {
@@ -351,13 +370,13 @@ type StreamBaseline struct {
 }
 
 type TmKnowledge struct {
-	ID          int64
-	Platform    string
-	Channel     string
-	Position    int64
-	Content     string
-	AddedBy     string
-	AddedAtDate string
+	ID       int64
+	Platform string
+	Channel  string
+	Position int64
+	Content  string
+	AddedBy  string
+	AddedAtS int64
 }
 
 type VoteBallot struct {
