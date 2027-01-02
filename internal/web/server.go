@@ -31,6 +31,7 @@ func (ws *WebService) Start() {
 	mux.HandleFunc("/api/activity/global", enableCORS(ws.handleActivityGlobal))
 	mux.HandleFunc("/api/activity/channel", enableCORS(ws.handleActivityChannel))
 	mux.HandleFunc("/api/activity/user", enableCORS(ws.handleActivityUser))
+	mux.HandleFunc("/api/tickets", enableCORS(ws.handleTicketSubmit))
 	mux.HandleFunc("/api/vote/submit", enableCORS(ws.handleVoteSubmit))
 	mux.HandleFunc("/api/vote/results", enableCORS(ws.handleVoteResults))
 	mux.HandleFunc("/api/place/me", enableCORS(ws.handlePlaceMe))

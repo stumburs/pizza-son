@@ -78,3 +78,9 @@ channels = ["channel_id"]
 # SQLite database holding all bot data. Defaults to data/pizza-son.db.
 # PIZZA_SON_DB environment variable overrides this when set.
 path = "data/pizza-son.db"
+
+[trello]
+# Ticket submissions are disabled when any of these values is empty.
+key = ""
+token = ""
+list_id = ""

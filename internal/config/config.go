@@ -34,6 +34,12 @@ type StorageConfig struct {
 	Path string `toml:"path"`
 }
 
+type TrelloConfig struct {
+	Key    string `toml:"key"`
+	Token  string `toml:"token"`
+	ListID string `toml:"list_id"`
+}
+
 type Config struct {
 	Twitch struct {
 		User            string `toml:"user"`
@@ -85,6 +91,7 @@ type Config struct {
 	} `toml:"fluxer"`
 
 	Storage *StorageConfig `toml:"storage,omitempty"`
+	Trello  TrelloConfig   `toml:"trello"`
 }
 
 var cfg *Config

@@ -205,6 +205,16 @@ every request (Discord channels skipped), pairs each channel with emotes from
 
 Channels sorted by quote count desc, then name asc.
 
+### `POST /api/tickets`
+
+Used by `/submit`. Creates a Trello card in the configured `[trello]` list.
+Body `{ "name": "...", "type": "Idea" | "Issue", "description": "...", "website": "" }`.
+`name` is required (max 50 characters), `description` is required (max 2000
+characters), and `website` is a hidden honeypot field that must stay empty.
+Returns `201` with `{ "ok": true, "message": "..." }`. Returns `503` when
+Trello settings are not configured, `429` when rate limited, and `400` for
+validation failures.
+
 ### `GET /api/docs`
 
 Used by `/docs`. `Cache-Control: no-store`. Built live from the command
