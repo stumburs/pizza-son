@@ -113,6 +113,23 @@ type ChannelActivitySummary struct {
 	Users               int             `json:"users"`
 }
 
+// SiteActivityStats is the lightweight aggregate view used by the public
+// overview. It omits hourly/daily breakdowns and per-user counters.
+type SiteActivityStats struct {
+	Channels map[string]SiteChannelActivity
+}
+
+type SiteChannelActivity struct {
+	Platform            models.Platform
+	Messages            int
+	Commands            int
+	ListenerActivations int
+	Users               int
+	CommandUsage        map[string]int
+	ListenerUsage       map[string]int
+	UserNames           map[string]struct{}
+}
+
 // UserActivityStats is the per-user view split by channel.
 type UserActivityStats struct {
 	Username            string                   `json:"username"`
@@ -126,6 +143,7 @@ type ActivityRepository interface {
 	InsertActivityEvent(ctx context.Context, input storage.ActivityEventInput) error
 	ListActivityChannels(ctx context.Context) ([]storage.ActivityChannelRef, error)
 	LoadActivityChannelData(ctx context.Context, channel string) (storage.ActivityChannelSnapshot, bool, error)
+	LoadActivitySiteData(ctx context.Context) (map[string]storage.ActivitySiteChannel, error)
 }
 
 // ActivityService records every chat message, command invocation and listener
@@ -308,6 +326,32 @@ func (s *ActivityService) GlobalStats() GlobalActivityStats {
 		}
 	}
 	stats.UniqueUsers = len(seenUsers)
+	return stats
+}
+
+// SiteStats returns the lightweight per-channel aggregates used by the overview.
+func (s *ActivityService) SiteStats() SiteActivityStats {
+	stats := SiteActivityStats{Channels: make(map[string]SiteChannelActivity)}
+	if s == nil || s.repo == nil {
+		return stats
+	}
+	data, err := s.repo.LoadActivitySiteData(context.Background())
+	if err != nil {
+		log.Println("[Activity] Failed to load site activity data:", err)
+		return stats
+	}
+	for name, channel := range data {
+		stats.Channels[strings.ToLower(name)] = SiteChannelActivity{
+			Platform:            models.Platform(channel.Platform),
+			Messages:            channel.Totals["message"],
+			Commands:            channel.Totals["command"],
+			ListenerActivations: channel.Totals["listener"],
+			Users:               len(channel.Users),
+			CommandUsage:        channel.CommandUsage,
+			ListenerUsage:       channel.ListenerUsage,
+			UserNames:           channel.Users,
+		}
+	}
 	return stats
 }
 

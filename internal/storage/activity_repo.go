@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 )
 
 type ActivityEventInput struct {
@@ -38,6 +39,18 @@ type ActivityChannelSnapshot struct {
 	Days     map[string]map[string]int
 	Usage    map[string]map[string]int
 	Users    map[string]ActivityUserState
+}
+
+// ActivitySiteChannel is the lightweight per-channel data needed by the public
+// site summary. It intentionally omits hourly/daily breakdowns and per-user
+// counters.
+type ActivitySiteChannel struct {
+	Platform      string
+	Channel       string
+	Totals        map[string]int
+	CommandUsage  map[string]int
+	ListenerUsage map[string]int
+	Users         map[string]struct{}
 }
 
 type ActivityBaselineTotal struct {
@@ -228,6 +241,159 @@ func (db *DB) LoadActivityChannelData(ctx context.Context, channel string) (Acti
 		}
 	}
 	return snapshot, true, nil
+}
+
+// LoadActivitySiteData returns the aggregate activity data needed by the
+// public overview in a few whole-table queries rather than six queries per
+// channel. This keeps /api/site/summary fast when activity_events is large.
+func (db *DB) LoadActivitySiteData(ctx context.Context) (map[string]ActivitySiteChannel, error) {
+	channelRows, err := db.sql.QueryContext(ctx, `
+SELECT CAST(MIN(platform) AS TEXT) AS platform, channel
+FROM (
+    SELECT platform, channel FROM activity_event_channel_totals
+    UNION ALL
+    SELECT platform, lower(channel) AS channel FROM activity_baseline_channel_totals
+)
+GROUP BY channel
+ORDER BY channel`)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]ActivitySiteChannel)
+	for channelRows.Next() {
+		var platform, channel string
+		if err := channelRows.Scan(&platform, &channel); err != nil {
+			_ = channelRows.Close()
+			return nil, err
+		}
+		name := strings.ToLower(channel)
+		result[name] = ActivitySiteChannel{
+			Platform:      platform,
+			Channel:       name,
+			Totals:        make(map[string]int),
+			CommandUsage:  make(map[string]int),
+			ListenerUsage: make(map[string]int),
+			Users:         make(map[string]struct{}),
+		}
+	}
+	if err := channelRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := channelRows.Err(); err != nil {
+		return nil, err
+	}
+	ensureChannel := func(name string) ActivitySiteChannel {
+		name = strings.ToLower(name)
+		channel, ok := result[name]
+		if !ok {
+			channel = ActivitySiteChannel{
+				Channel:       name,
+				Totals:        make(map[string]int),
+				CommandUsage:  make(map[string]int),
+				ListenerUsage: make(map[string]int),
+				Users:         make(map[string]struct{}),
+			}
+			result[name] = channel
+		}
+		return channel
+	}
+
+	totalRows, err := db.sql.QueryContext(ctx, `
+SELECT channel, kind, CAST(SUM(count) AS INTEGER) AS count
+FROM (
+    SELECT channel, kind, count FROM activity_event_channel_totals
+    UNION ALL
+    SELECT lower(activity_baseline_channel_totals.channel) AS channel,
+           activity_baseline_channel_totals.kind AS kind,
+           activity_baseline_channel_totals.activations AS count
+    FROM activity_baseline_channel_totals
+)
+GROUP BY channel, kind`)
+	if err != nil {
+		return nil, err
+	}
+	for totalRows.Next() {
+		var channel, kind string
+		var count int64
+		if err := totalRows.Scan(&channel, &kind, &count); err != nil {
+			_ = totalRows.Close()
+			return nil, err
+		}
+		ensureChannel(channel).Totals[kind] = int(count)
+	}
+	if err := totalRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := totalRows.Err(); err != nil {
+		return nil, err
+	}
+
+	usageRows, err := db.sql.QueryContext(ctx, `
+SELECT channel, kind, target, CAST(SUM(count) AS INTEGER) AS count
+FROM (
+    SELECT channel, kind, target, count FROM activity_event_usage
+    UNION ALL
+    SELECT lower(activity_baseline_usage.channel) AS channel,
+           activity_baseline_usage.kind AS kind,
+           activity_baseline_usage.target AS target,
+           activity_baseline_usage.count AS count
+    FROM activity_baseline_usage
+)
+GROUP BY channel, kind, target`)
+	if err != nil {
+		return nil, err
+	}
+	for usageRows.Next() {
+		var channel, kind, target string
+		var count int64
+		if err := usageRows.Scan(&channel, &kind, &target, &count); err != nil {
+			_ = usageRows.Close()
+			return nil, err
+		}
+		snapshot := ensureChannel(channel)
+		switch kind {
+		case "command":
+			snapshot.CommandUsage[target] = int(count)
+		case "listener":
+			snapshot.ListenerUsage[target] = int(count)
+		}
+	}
+	if err := usageRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := usageRows.Err(); err != nil {
+		return nil, err
+	}
+
+	userRows, err := db.sql.QueryContext(ctx, `
+SELECT channel, username
+FROM (
+    SELECT channel, username FROM activity_event_users
+    UNION ALL
+    SELECT lower(activity_baseline_users.channel) AS channel,
+           lower(activity_baseline_users.username) AS username
+    FROM activity_baseline_users
+    WHERE lower(activity_baseline_users.username) <> ''
+)
+GROUP BY channel, username`)
+	if err != nil {
+		return nil, err
+	}
+	for userRows.Next() {
+		var channel, username string
+		if err := userRows.Scan(&channel, &username); err != nil {
+			_ = userRows.Close()
+			return nil, err
+		}
+		ensureChannel(channel).Users[username] = struct{}{}
+	}
+	if err := userRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := userRows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (db *DB) ReplaceActivityChannelBaselines(ctx context.Context, input ActivityBaselineInput) error {

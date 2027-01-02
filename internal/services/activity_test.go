@@ -109,6 +109,18 @@ func TestActivityServiceRecordsAndAggregates(t *testing.T) {
 		t.Errorf("user channels = %#v, want pizza_tm", user.Channels)
 	}
 
+	site := svc.SiteStats()
+	siteChannel, ok := site.Channels["pizza_tm"]
+	if !ok {
+		t.Fatalf("site stats channel missing: %#v", site.Channels)
+	}
+	if siteChannel.Messages != 2 || siteChannel.Commands != 1 || siteChannel.ListenerActivations != 1 {
+		t.Errorf("site channel totals = %#v", siteChannel)
+	}
+	if siteChannel.Users != 2 || siteChannel.CommandUsage["bertcheck"] != 1 || siteChannel.ListenerUsage["bert"] != 1 {
+		t.Errorf("site channel details = %#v", siteChannel)
+	}
+
 	global := svc.GlobalStats()
 	if global.TotalMessages != 2 || global.TotalCommands != 1 || global.TotalListenerActivations != 1 {
 		t.Errorf("global stats = %#v", global)

@@ -11,17 +11,11 @@ import (
 )
 
 type fakeActivity struct {
-	global   services.GlobalActivityStats
-	channels map[string]services.ChannelActivity
+	stats services.SiteActivityStats
 }
 
-func (f fakeActivity) GlobalStats() services.GlobalActivityStats {
-	return f.global
-}
-
-func (f fakeActivity) ChannelStats(channel string) (services.ChannelActivity, bool) {
-	stats, ok := f.channels[channel]
-	return stats, ok
+func (f fakeActivity) SiteStats() services.SiteActivityStats {
+	return f.stats
 }
 
 func TestBuildSiteSummary(t *testing.T) {
@@ -35,34 +29,30 @@ func TestBuildSiteSummary(t *testing.T) {
 	cfg.Discord.Channels = []string{"123456789012345678"}
 
 	activity := fakeActivity{
-		global: services.GlobalActivityStats{
-			Channels: map[string]services.ChannelActivitySummary{
-				"alpha":              {Platform: models.PlatformTwitch},
-				"beta":               {Platform: models.PlatformTwitch},
-				"123456789012345678": {Platform: models.PlatformDiscord},
-			},
-		},
-		channels: map[string]services.ChannelActivity{
-			"alpha": {
-				Platform:  models.PlatformTwitch,
-				Messages:  services.ActivityMetric{Total: 10},
-				Commands:  services.ActivityMetric{Total: 3},
-				Listeners: services.ActivityMetric{Total: 2},
-				Users: map[string]*services.ActivityUser{
-					"alice": {},
-					"bob":   {},
+		stats: services.SiteActivityStats{
+			Channels: map[string]services.SiteChannelActivity{
+				"alpha": {
+					Platform:            models.PlatformTwitch,
+					Messages:            10,
+					Commands:            3,
+					ListenerActivations: 2,
+					Users:               2,
+					UserNames:           map[string]struct{}{"alice": {}, "bob": {}},
+					CommandUsage:        map[string]int{"hello": 2, "help": 1},
+					ListenerUsage:       map[string]int{"bert": 2},
 				},
-				CommandUsage:  map[string]int{"hello": 2, "help": 1},
-				ListenerUsage: map[string]int{"bert": 2},
-			},
-			"beta": {
-				Platform: models.PlatformTwitch,
-				Messages: services.ActivityMetric{Total: 5},
-				Users: map[string]*services.ActivityUser{
-					"carol": {},
+				"beta": {
+					Platform:      models.PlatformTwitch,
+					Messages:      5,
+					Users:         1,
+					UserNames:     map[string]struct{}{"carol": {}},
+					CommandUsage:  map[string]int{"hello": 1},
+					ListenerUsage: map[string]int{"bert": 1},
 				},
-				CommandUsage:  map[string]int{"hello": 1},
-				ListenerUsage: map[string]int{"bert": 1},
+				"123456789012345678": {
+					Platform:  models.PlatformDiscord,
+					UserNames: map[string]struct{}{"alice": {}},
+				},
 			},
 		},
 	}

@@ -70,8 +70,7 @@ type SiteSummary struct {
 // siteActivityReader is the slice of the activity service the public summary
 // needs. It exists so the summary can be tested without touching disk.
 type siteActivityReader interface {
-	GlobalStats() services.GlobalActivityStats
-	ChannelStats(channel string) (services.ChannelActivity, bool)
+	SiteStats() services.SiteActivityStats
 }
 
 // GET /api/site/summary
@@ -135,9 +134,9 @@ func buildSiteSummary(
 		}
 	}
 
-	activityStats := services.GlobalActivityStats{}
+	activityStats := services.SiteActivityStats{Channels: map[string]services.SiteChannelActivity{}}
 	if activity != nil {
-		activityStats = activity.GlobalStats()
+		activityStats = activity.SiteStats()
 	}
 
 	channels := make(map[string]struct{})
@@ -166,18 +165,19 @@ func buildSiteSummary(
 	listenerUsage := make(map[string]int)
 
 	for name := range channels {
-		var stats services.ChannelActivity
-		if activity != nil {
-			stats, _ = activity.ChannelStats(name)
+		stats, hasStats := activityStats.Channels[name]
+		platform := models.PlatformTwitch
+		if hasStats && stats.Platform != "" {
+			platform = stats.Platform
 		}
 
 		channel := SiteChannel{
 			Name:      name,
-			Platform:  models.PlatformTwitch,
-			Messages:  stats.Messages.Total,
-			Commands:  stats.Commands.Total,
-			Listeners: stats.Listeners.Total,
-			Users:     len(stats.Users),
+			Platform:  platform,
+			Messages:  stats.Messages,
+			Commands:  stats.Commands,
+			Listeners: stats.ListenerActivations,
+			Users:     stats.Users,
 			Berts:     bertTotalsByChannel[name],
 			Streamed:  streams.ChannelSeconds[name],
 		}
@@ -201,7 +201,7 @@ func buildSiteSummary(
 		summary.Totals.Commands += channel.Commands
 		summary.Totals.ListenerActivations += channel.Listeners
 
-		for user := range stats.Users {
+		for user := range stats.UserNames {
 			seenUsers[user] = struct{}{}
 		}
 		for command, count := range stats.CommandUsage {
